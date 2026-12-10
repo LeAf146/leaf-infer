@@ -48,3 +48,5 @@ __pycache__/
 Thumbs.db
 *.swp
 *.swo
+
+model/
