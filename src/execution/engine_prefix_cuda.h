@@ -10,8 +10,10 @@
 
 namespace leaf {
 
-// Selected once at setup. FlashPagedGraph requires a graph-enabled build.
-enum class PrefixExecution { Naive, FlashPaged, FlashPagedGraph };
+// Selected at setup. Both graph modes require a graph-enabled build.
+// The batch modes share work for 2..8 pure decode rows; only
+// FlashPagedBatchGraph replays each covered batch in one launch.
+enum class PrefixExecution { Naive, FlashPaged, FlashPagedGraph, FlashPagedBatch, FlashPagedBatchGraph };
 
 struct PrefixCacheOptions {
     std::size_t pool_blocks;
@@ -27,6 +29,7 @@ struct PrefixGenerationStats {
     std::size_t published_requests=0,eviction_passes=0,cached_blocks=0,free_blocks=0;
     bool failed=false;
     // Completed batches only. Mixed prefill/decode is eager as a whole.
+    // Graph launches equal replay_batches in batch mode and replay_rows in serial mode.
     std::size_t replay_batches=0, replay_rows=0, eager_decode_rows=0;
 };
 
@@ -39,7 +42,7 @@ public:
                          int device=0,std::size_t max_active_sequences=1,
                          std::size_t max_batch_tokens=Qwen3Config::context_limit,
                          bool chunked_prefill=false);
-    // Quantized owners require explicit FlashPaged or FlashPagedGraph. Only
+    // Quantized owners require an explicit paged FLASH mode. Only
     // W8 and W4-LS3 are accepted; the KV pool remains BF16 in either mode.
     CudaQwen3PrefixEngine(const Qwen3Config& config, const CudaQuantWeights& weights,
                           const Tokenizer& tokenizer, PrefixCacheOptions cache_options,

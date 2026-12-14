@@ -56,6 +56,13 @@ __device__ void ordered_value(const float* scores, const BF* v, BF* out, int len
 // Share only one head's scores, not the K/V rows or a global split buffer.
 template<class Length>
 __global__ __launch_bounds__(splits * lanes) void decode(const BF* q, const BF* k, const BF* v, BF* out, Length visible, int kv_heads, float scale) {
+    if constexpr (std::is_same_v<Length, const batch_detail::Row*>) {
+        visible += blockIdx.z;
+        if (flash_detail::visible_length(visible) < flash_split_min_kv) return;
+        const auto offset = static_cast<std::size_t>(blockIdx.z) * gridDim.x * dim;
+        q += offset;
+        out += offset;
+    }
     const int length = flash_detail::visible_length(visible);
     if constexpr (std::is_pointer_v<Length>) {
         k += visible->slot_offset;

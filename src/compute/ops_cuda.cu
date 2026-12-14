@@ -1,4 +1,5 @@
 #include "ops_cuda.h"
+#include "decode_batch_cuda.h"
 #include "rms_norm_detail.h"
 #include "pointwise_detail.h"
 
@@ -111,6 +112,72 @@ void matmul(BlasContext& context, const Tensor& input, const Tensor& weight, Ten
         static_cast<int>(n), static_cast<int>(m), static_cast<int>(k), &alpha,
         weight.data, type, static_cast<int>(k), input.data, type, static_cast<int>(k), &beta,
         output.data, output.dtype == DType::F32 ? CUDA_R_32F : type, static_cast<int>(n), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "cublasGemmEx");
+}
+
+namespace {
+// Match the measured sm_89 reductions: standalone 1024x1024 K/V uses
+// a whole warp per column, unlike the K/V slice of a packed QKV projection.
+template<int Rows, int Lanes>
+__global__ void project_rows(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                             __nv_bfloat16* __restrict__ y, int k, int n) {
+    const int col = blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (col >= n) return;
+    float acc[Rows]{};
+    const auto* weights = w + static_cast<std::size_t>(col) * k;
+    #pragma unroll 4
+    for (int j = lane; j < k; j += Lanes) {
+        const float value = __bfloat162float(weights[j]);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            acc[r] = __fmaf_rn(__bfloat162float(x[r * k + j]), value, acc[r]);
+    }
+    // A partial last CTA may have only one valid half warp. The mask must
+    // still cover every lane of that half after an uneven K iteration.
+    const unsigned mask = Lanes == 32 ? 0xffffffffu : ((threadIdx.y & 1) ? 0xffff0000u : 0x0000ffffu);
+    #pragma unroll
+    for (int delta = Lanes / 2; delta; delta >>= 1) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            acc[r] += __shfl_down_sync(mask, acc[r], delta, Lanes);
+    }
+    if (!lane) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) y[r * n + col] = __float2bfloat16_rn(acc[r]);
+    }
+}
+} // namespace
+
+void decode_projection(BlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output,
+                       DecodeReduction reduction) {
+    const auto xb = bytes(input), wb = bytes(weight), yb = bytes(output);
+    const auto rows = input.shape[0], k = input.shape[1], n = weight.shape[0];
+    if (input.dtype != DType::BF16 || weight.dtype != DType::BF16 || output.dtype != DType::BF16 ||
+        input.device != Device{Backend::CUDA, context.device()} || weight.device != input.device ||
+        output.device != input.device || rows < 2 || rows > 8 || weight.shape[1] != k ||
+        output.shape[0] != rows || output.shape[1] != n || k > std::numeric_limits<int>::max() / 8 ||
+        n > std::numeric_limits<int>::max() / 8 || overlaps(output.data, yb, input.data, xb) ||
+        overlaps(output.data, yb, weight.data, wb))
+        throw std::invalid_argument("invalid batched BF16 decode projection");
+    const auto launch = [&]<int Rows>() {
+        const auto run = [&]<int Lanes>() {
+            project_rows<Rows, Lanes><<<static_cast<unsigned>((n + 7) / 8), dim3(Lanes, 8), 0, context.stream()>>>(
+                static_cast<const __nv_bfloat16*>(input.data), static_cast<const __nv_bfloat16*>(weight.data),
+                static_cast<__nv_bfloat16*>(output.data), static_cast<int>(k), static_cast<int>(n));
+        };
+        if (reduction == DecodeReduction::Warp) run.template operator()<32>();
+        else run.template operator()<16>();
+    };
+    switch (rows) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+    }
+    check_cuda(cudaGetLastError(), "batched BF16 projection launch");
 }
 
 namespace {
@@ -274,6 +341,19 @@ __device__ inline Pos rope_start(Pos position) { return position; }
 __device__ inline Pos rope_start(const Pos* position) { return *position; }
 #endif
 
+template<class T>
+__device__ __forceinline__ void rotate_pair(const T* input, T* output, std::size_t i, std::size_t half,
+                                           Pos position, float theta) {
+    const float a = static_cast<float>(input[i]);
+    const float b = static_cast<float>(input[i + half]);
+    const float inv = expf(-static_cast<float>(i) / static_cast<float>(half) * logf(theta));
+    const float angle = static_cast<float>(position) * inv;
+    float sine, cosine;
+    sincosf(angle, &sine, &cosine);
+    output[i] = static_cast<T>(a * cosine - b * sine);
+    output[i + half] = static_cast<T>(a * sine + b * cosine);
+}
+
 template<class T, class Start>
 __global__ void rope_kernel(const T* input, T* output, std::size_t rows, std::size_t heads_per_token,
                             std::size_t half, Start position, float theta) {
@@ -284,16 +364,77 @@ __global__ void rope_kernel(const T* input, T* output, std::size_t rows, std::si
     const auto i = pair % half;
     const auto base = row * half * 2;
     const auto token_position = rope_start(position) + static_cast<std::int64_t>(row / heads_per_token);
-    const float a = static_cast<float>(input[base + i]);
-    const float b = static_cast<float>(input[base + i + half]);
-    const float inv = expf(-static_cast<float>(i) / static_cast<float>(half) * logf(theta));
-    const float angle = static_cast<float>(token_position) * inv;
-    float sine, cosine;
-    sincosf(angle, &sine, &cosine);
-    output[base + i] = static_cast<T>(a * cosine - b * sine);
-    output[base + i + half] = static_cast<T>(a * sine + b * cosine);
+    rotate_pair(input + base, output + base, i, half, token_position, theta);
+}
+
+__global__ void stage_rows(batch_detail::Inputs inputs, batch_detail::Staged* dst, int count) {
+    const int i = threadIdx.x;
+    if (i >= batch_detail::max_rows) return;
+    if (i >= count) {
+        // A partial bucket can immediately follow a full bucket.
+        dst->rows[i] = {-1, 0};
+        dst->tokens[i] = 0;
+        return;
+    }
+    dst->rows[i] = inputs.rows[i];
+    dst->tokens[i] = *inputs.tokens[i];
+}
+
+// Each block rotates one Q or K head. Write rotated K and unchanged V directly
+// to the destination slot; attention on this stream sees the entire append.
+template<class Layout>
+__global__ void rotate_append(Layout kv, __nv_bfloat16* q,
+                              const __nv_bfloat16* k, const __nv_bfloat16* v,
+                              __nv_bfloat16* keys, __nv_bfloat16* values, float theta) {
+    const int i = blockIdx.z, head = blockIdx.x, col = threadIdx.x;
+    const auto row = kv.rows[i];
+    if (row.position < 0) return;
+    if (head < 16) {
+        auto* query = q + (i * 16 + head) * 128;
+        rotate_pair(query, query, col, 64, row.position, theta);
+    } else {
+        const auto src = (i * 8 + head - 16) * 128;
+        auto offset = row.slot_offset;
+        auto token = static_cast<std::size_t>(row.position);
+        if constexpr (std::is_same_v<Layout, batch_detail::PagedRows>) {
+            const auto physical = kv.table[offset + token / kv.page];
+            if (physical >= kv.pool_blocks) return; // attention signals a corrupt mapping as NaN
+            offset = physical * kv.stride;
+            token %= kv.page;
+        }
+        const auto dst = offset + (token * 8 + head - 16) * 128;
+        rotate_pair(k + src, keys + dst, col, 64, row.position, theta);
+        values[dst + col] = v[src + col];
+        values[dst + col + 64] = v[src + col + 64];
+    }
 }
 } // namespace
+
+void batch_detail::stage(const Inputs& inputs, Staged* device, int count, cudaStream_t stream) {
+    if (!device || count < 1 || count > max_rows) throw std::invalid_argument("invalid decode metadata");
+    stage_rows<<<1, 32, 0, stream>>>(inputs, device, count);
+    check_cuda(cudaGetLastError(), "stage decode rows");
+}
+
+template<class Layout>
+static void rotate_rows(const Layout& kv, std::size_t layer, Tensor& q, const Tensor& k, const Tensor& v,
+                        float theta, cudaStream_t stream) {
+    const auto count = static_cast<unsigned>(q.shape[0]);
+    auto* keys = reinterpret_cast<__nv_bfloat16*>(kv.pool + layer * 2 * kv.plane);
+    rotate_append<<<dim3(24, 1, count), 64, 0, stream>>>(kv, static_cast<__nv_bfloat16*>(q.data),
+        static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+        keys, keys + kv.plane, theta);
+    check_cuda(cudaGetLastError(), "batched decode RoPE and KV append");
+}
+
+void batch_detail::rope_append(const DenseKV& kv, std::size_t layer, Tensor& q, const Tensor& k, const Tensor& v,
+                               float theta, cudaStream_t stream) {
+    rotate_rows(kv, layer, q, k, v, theta, stream);
+}
+void batch_detail::rope_append(const PagedRows& kv, std::size_t layer, Tensor& q, const Tensor& k, const Tensor& v,
+                               float theta, cudaStream_t stream) {
+    rotate_rows(kv, layer, q, k, v, theta, stream);
+}
 
 void rope(const Tensor& input, Pos position, float theta, Tensor& output, cudaStream_t stream) {
     if (input.device.backend != Backend::CUDA || input.device.index < 0 ||

@@ -5,9 +5,7 @@
 #include <string>
 
 namespace leaf {
-#ifdef LEAF_ENABLE_CUDA_GRAPH
 class KVCachePagedCuda;
-#endif
 
 // Opt-in CUDA paged Group using the same exact-token index as the CPU adapter.
 // Model identity/layout are fixed for this instance. One state owner and one
@@ -54,12 +52,10 @@ public:
     [[nodiscard]] DType dtype() const noexcept override;
 
 private:
-#ifdef LEAF_ENABLE_CUDA_GRAPH
-    // Only the owning engine may bind the graph. Live sequence lifecycle
-    // and publication always go through this prefix index, never the graph.
+    // Only the owning engine can bind a direct executor. Sequence lifecycle
+    // and publication always go through this prefix index.
     friend class CudaQwen3PrefixEngine;
-    [[nodiscard]] KVCachePagedCuda& graph_pool();
-#endif
+    [[nodiscard]] KVCachePagedCuda& execution_pool();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -32,9 +32,7 @@ void KVCachePagedWithPrefixCuda::publish_prefix(SeqId id,std::span<const TokenId
 void KVCachePagedWithPrefixCuda::evict_prefixes(std::size_t target){impl_->evict(target);}
 bool KVCachePagedWithPrefixCuda::reclaim_for(std::size_t required){return impl_->reclaim_for(required);}
 cuda::PagedKVProvider* KVCachePagedWithPrefixCuda::device_pages(){return impl_->cache->device_pages();}
-#ifdef LEAF_ENABLE_CUDA_GRAPH
-KVCachePagedCuda& KVCachePagedWithPrefixCuda::graph_pool() { return *impl_->cache; }
-#endif
+KVCachePagedCuda& KVCachePagedWithPrefixCuda::execution_pool() { return *impl_->cache; }
 void KVCachePagedWithPrefixCuda::synchronize(){impl_->cache->synchronize();}
 std::size_t KVCachePagedWithPrefixCuda::cached_blocks()const noexcept{return impl_->indexed_blocks;}
 std::size_t KVCachePagedWithPrefixCuda::free_blocks()const noexcept{return impl_->cache->free_blocks();}

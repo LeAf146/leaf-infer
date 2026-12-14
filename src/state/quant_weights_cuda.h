@@ -14,8 +14,12 @@ struct DeviceQuantLayer {
 };
 
 struct DeviceQuantModel {
+    enum class Format { W8, W4, W4LS3 };
     DeviceWeight embedding, final_norm;
     std::vector<DeviceQuantLayer> layers;
+    // W4 and W4-LS3 use the same tensor layout. Keep the validated archive
+    // format on the view so an executor can distinguish them at construction.
+    Format format = Format::W8;
     [[nodiscard]] const DeviceWeight& lm_head() const noexcept { return embedding; }
 };
 
@@ -24,7 +28,7 @@ struct DeviceQuantModel {
 // queued consumers must finish before destruction of this owner.
 class CudaQuantWeights {
 public:
-    enum class Format { W8, W4, W4LS3 };
+    using Format = DeviceQuantModel::Format;
     CudaQuantWeights(const W8ModelWeights& host, int device, cudaStream_t stream);
     CudaQuantWeights(const W4ModelWeights& host, int device, cudaStream_t stream);
     ~CudaQuantWeights();

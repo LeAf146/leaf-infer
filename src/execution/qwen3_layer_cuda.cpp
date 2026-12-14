@@ -197,7 +197,7 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
  Tensor scratch(void* data,std::span<const std::int64_t> shape)const{
   return {data,DType::BF16,shape,{Backend::CUDA,device},nullptr,-1};
  }
- void project(const Tensor& input, const auto& weight, Tensor& output) {
+ void project_default(const Tensor& input, const auto& weight, Tensor& output) {
   if constexpr(quantized){
    auto tmp = scratch(packed.expansion, weight.shape);
    if constexpr(Format == CudaWeightMode::W4) cuda::matmul_w4(blas, input, weight, output, &tmp);
@@ -205,9 +205,11 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
   }else cuda::matmul(blas,input,weight.tensor(device),output);
  }
 
- template<bool Recording = false>
+ template<bool Recording = false, bool Batched = false>
  void forward(SeqId seq_id,Pos position,const Tensor& input,Tensor& output,
-              [[maybe_unused]] const cuda::graph_detail::DecodeRecording* recording = nullptr){
+              [[maybe_unused]] const cuda::graph_detail::DecodeRecording* recording = nullptr,
+              [[maybe_unused]] const DecodeLayout* batch = nullptr){
+  static_assert(!Batched || (supports_batch && !Recording));
   static_assert(!Recording || fast || direct);
   if(input.device!=Device{Backend::CUDA,device}||output.device!=input.device||input.dtype!=DType::BF16||output.dtype!=DType::BF16||
      input.quant||output.quant||input.shape.size()!=2||input.shape[0]<=0||input.shape[1]!=static_cast<std::int64_t>(hidden)||
@@ -224,7 +226,15 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
    cudaStreamCaptureStatus capture{};
    check(cudaStreamIsCapturing(blas.stream(),&capture),"Qwen3 direct FLASH capture query");
 #ifdef LEAF_ENABLE_CUDA_GRAPH
-   if constexpr(Recording){
+   if constexpr (Batched) {
+    if (recording) {
+     KVCacheGroupCuda* owner = direct ? static_cast<KVCacheGroupCuda*>(recording->pages) : recording->dense;
+     if (capture != cudaStreamCaptureStatusActive || !owner || &owner->layer(layer_index) != &kv)
+      throw std::logic_error("invalid batched decode capture owner");
+    } else if (capture != cudaStreamCaptureStatusNone) {
+     throw std::logic_error("batched decode cannot be captured externally");
+    }
+   } else if constexpr(Recording){
     if(capture!=cudaStreamCaptureStatusActive || !recording || count!=1 || seq_id!=0)
      throw std::logic_error("invalid private FLASH decode recording");
     if constexpr(direct){
@@ -252,11 +262,25 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
   const auto w_input=weights.input_norm.tensor(device),w_post=weights.post_attention_norm.tensor(device),
              w_qnorm=weights.q_norm.tensor(device),w_knorm=weights.k_norm.tensor(device);
 
+  const auto project = [&](const Tensor& x, const auto& weight, Tensor& y) {
+   if constexpr (Batched && Format == CudaWeightMode::W4) cuda::decode_w4(blas, x, weight, y);
+   else if constexpr (Batched && Format == CudaWeightMode::W8) cuda::decode_w8(blas, x, weight, y);
+   else if constexpr (Batched) cuda::decode_projection(blas, x, weight.tensor(device), y);
+   else project_default(x, weight, y);
+  };
   cuda::rms_norm(input,w_input,config.rms_norm_eps,norm_tensor,blas.stream());
   const auto project_separately = [&] {
-   project(norm_tensor,weights.q_proj,q_matrix);
-   project(norm_tensor,weights.k_proj,k_matrix);
-   project(norm_tensor,weights.v_proj,v_matrix);
+   if constexpr (Batched && direct && !quantized) {
+    // Paged serial decode projects Q, K and V separately. Preserve its
+    // reduction order while processing every active row in each launch.
+    cuda::matmul(blas,norm_tensor,weights.q_proj.tensor(device),q_matrix);
+    cuda::decode_projection(blas,norm_tensor,weights.k_proj.tensor(device),k_matrix,cuda::DecodeReduction::Warp);
+    cuda::decode_projection(blas,norm_tensor,weights.v_proj.tensor(device),v_matrix,cuda::DecodeReduction::Warp);
+   } else {
+    project(norm_tensor,weights.q_proj,q_matrix);
+    project(norm_tensor,weights.k_proj,k_matrix);
+    project(norm_tensor,weights.v_proj,v_matrix);
+   }
   };
   if constexpr(fast && !quantized){
    // Only one row is already in [Q | K | V] order. For M > 1 each row
@@ -272,6 +296,12 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
   }else project_separately();
   cuda::rms_norm(q_tensor,w_qnorm,config.rms_norm_eps,q_tensor,blas.stream());
   cuda::rms_norm(k_tensor,w_knorm,config.rms_norm_eps,k_tensor,blas.stream());
+  const auto scale=1.0F/std::sqrt(static_cast<float>(config.head_dim));
+  if constexpr (Batched) {
+   cuda::batch_detail::rope_append(*batch, layer_index, q_tensor, k_tensor, v_tensor,
+                                   config.rope_theta, blas.stream());
+   cuda::batch_detail::attention(*batch, layer_index, q_tensor, scale, attention_tensor, blas.stream());
+  } else {
   const auto append_fixed = [&] {
    cuda::rope(q_tensor,position,config.rope_theta,q_tensor,blas.stream());
    cuda::rope(k_tensor,position,config.rope_theta,k_tensor,blas.stream());
@@ -289,7 +319,6 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
   }else
 #endif
   append_fixed();
-  const auto scale=1.0F/std::sqrt(static_cast<float>(config.head_dim));
 #ifdef LEAF_ENABLE_CUDA_GRAPH
   if constexpr(Recording){
    if constexpr(direct){
@@ -303,6 +332,7 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
 #endif
   {
    (*bound_attention)(q_tensor,seq_id,static_cast<Pos>(kv_len),scale,true,attention_tensor);
+  }
   }
   project(attention_matrix,weights.o_proj,attention_projection_tensor);
   if constexpr(Mode==ResidualNormMode::Fused){
@@ -331,6 +361,12 @@ struct CudaQwen3LayerT<Mode, Attention, Format>::Impl {
   cuda::add(residual_tensor,mlp_output_tensor,output,blas.stream());
  }
 };
+
+template<ResidualNormMode Mode, CudaAttentionMode Attention, CudaWeightMode Format>
+void CudaQwen3LayerT<Mode, Attention, Format>::decode_rows(const DecodeLayout& layout,
+    const Tensor& input, Tensor& output, const cuda::graph_detail::DecodeRecording* capture) requires supports_batch {
+    impl_->template forward<false, true>(0, 0, input, output, capture, &layout);
+}
 
 template<ResidualNormMode Mode, CudaAttentionMode Attention, CudaWeightMode Format>
 CudaQwen3LayerT<Mode, Attention, Format>::CudaQwen3LayerT(const Qwen3Config& config,const Weights& weights,

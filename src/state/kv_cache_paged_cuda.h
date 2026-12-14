@@ -1,8 +1,10 @@
 #pragma once
 
+#include "decode_batch_cuda.h"
 #include "kv_cache_group_cuda.h"
 
 namespace leaf {
+namespace cuda::batch_detail { class PagedAccess; }
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 class CudaQwen3GraphExecutor;
 namespace cuda::graph_detail { class DecodeRecording; }
@@ -65,14 +67,18 @@ private:
 #ifdef LEAF_ENABLE_CUDA_GRAPH
     friend class CudaQwen3GraphExecutor;
     [[nodiscard]] std::size_t replay_slots() const;
-    // Includes mixed/prefill fallback: reject aliases or overcommit before row zero.
-    [[nodiscard]] std::size_t check_graph_row(SeqId id, Pos pos, Pos length,
-                                               const Tensor& input, const Tensor* output) const;
-    void check_graph_budget(std::size_t pages) const;
     [[nodiscard]] cuda::graph_detail::DecodeStep stage_decode(SeqId id, Pos pos);
-    void commit_decode(SeqId id, Pos pos);
-    void fail_replay() noexcept;
 #endif
+    friend class cuda::batch_detail::PagedAccess;
+    [[nodiscard]] cuda::batch_detail::PagedRows decode_layout(const cuda::batch_detail::Row* rows,
+                                                              bool recording = false) const;
+    // Preflight the entire batch before acquiring pages or queuing any copies.
+    [[nodiscard]] std::size_t check_batch_row(SeqId id, Pos pos, Pos length,
+                                             const Tensor& input, const Tensor* output) const;
+    void check_batch_budget(std::size_t pages) const;
+    [[nodiscard]] std::size_t stage_table_row(SeqId id, Pos pos);
+    void commit_decode(SeqId id, Pos pos);
+    void fail_decode() noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

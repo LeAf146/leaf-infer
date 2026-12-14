@@ -91,6 +91,43 @@ if(BUILD_TESTING)
                      "${PROJECT_SOURCE_DIR}/model/Qwen3-0.6B" --paged)
             set_tests_properties(execution.paged_replay_cuda PROPERTIES LABELS "cuda;model;graph")
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                add_executable(test_batch_graph_cuda tests/test_batch_graph_cuda.cpp)
+                target_link_libraries(test_batch_graph_cuda PRIVATE leaf_execution_cuda)
+                target_link_options(test_batch_graph_cuda PRIVATE "LINKER:--wrap=cudaGraphLaunch"
+                    "LINKER:--wrap=cudaLaunchKernel" "LINKER:--wrap=cudaMalloc"
+                    "LINKER:--wrap=cudaMemcpyAsync" "LINKER:--wrap=cudaStreamSynchronize")
+                add_test(NAME execution.batch_graph_cuda COMMAND test_batch_graph_cuda
+                         "${PROJECT_SOURCE_DIR}/model/Qwen3-0.6B")
+                set_tests_properties(execution.batch_graph_cuda PROPERTIES LABELS "cuda;model;graph")
+                add_executable(benchmark_batch_engine EXCLUDE_FROM_ALL bench/batch_engine.cpp)
+                target_link_libraries(benchmark_batch_engine PRIVATE leaf_execution_cuda)
+                target_link_options(benchmark_batch_engine PRIVATE "LINKER:--wrap=cudaGraphLaunch"
+                    "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaMemcpyAsync" "LINKER:--wrap=cudaStreamSynchronize")
+                foreach(target benchmark_batch_decode benchmark_batch_profile benchmark_batch_projection
+                               benchmark_batch_graph benchmark_batch_w8 benchmark_batch_w4
+                               benchmark_batch_w8_graph benchmark_batch_w4_graph)
+                    add_executable(${target} EXCLUDE_FROM_ALL bench/batch_decode.cpp)
+                    target_link_libraries(${target} PRIVATE leaf_execution_cuda)
+                    target_link_options(${target} PRIVATE "LINKER:--wrap=cublasGemmEx"
+                        "LINKER:--wrap=cudaGraphLaunch" "LINKER:--wrap=cudaLaunchKernel"
+                        "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaMemcpyAsync"
+                        "LINKER:--wrap=cudaStreamSynchronize")
+                endforeach()
+                target_compile_definitions(benchmark_batch_profile PRIVATE LEAF_PROFILE_BATCH=1)
+                target_compile_definitions(benchmark_batch_projection PRIVATE LEAF_BATCH_PROJECTION=1)
+                target_compile_definitions(benchmark_batch_w8 PRIVATE LEAF_BATCH_PROJECTION=1 LEAF_BATCH_W8=1)
+                target_compile_definitions(benchmark_batch_w4 PRIVATE LEAF_BATCH_PROJECTION=1 LEAF_BATCH_W4=1)
+                target_compile_definitions(benchmark_batch_graph PRIVATE LEAF_BATCH_GRAPH=1)
+                target_compile_definitions(benchmark_batch_w8_graph PRIVATE LEAF_BATCH_GRAPH=1 LEAF_BATCH_W8=1)
+                target_compile_definitions(benchmark_batch_w4_graph PRIVATE LEAF_BATCH_GRAPH=1 LEAF_BATCH_W4=1)
+                foreach(target benchmark_batch_prefix benchmark_batch_prefix_physical benchmark_batch_prefix_graph)
+                    add_executable(${target} EXCLUDE_FROM_ALL bench/batch_prefix.cpp)
+                    target_link_libraries(${target} PRIVATE leaf_execution_cuda)
+                    target_link_options(${target} PRIVATE "LINKER:--wrap=cudaGraphLaunch" "LINKER:--wrap=cudaMalloc")
+                endforeach()
+                target_compile_definitions(benchmark_batch_prefix_physical PRIVATE LEAF_BATCH_PREFIX=1)
+                target_compile_definitions(benchmark_batch_prefix_graph PRIVATE LEAF_PREFIX_BATCH_GRAPH=1)
+                target_link_options(benchmark_batch_prefix_physical PRIVATE "LINKER:--wrap=cudaLaunchKernel")
                 target_compile_definitions(test_executor_graph_cuda PRIVATE LEAF_TRACE_DECODE_GRAPH=1)
                 target_link_options(test_executor_graph_cuda PRIVATE "LINKER:--wrap=cudaGraphLaunch"
                                     "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")
@@ -211,6 +248,13 @@ if(BUILD_TESTING)
             target_link_libraries(benchmark_vllm_batch PRIVATE leaf_execution_cuda)
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(test_batched_decode_cuda tests/test_batched_decode_cuda.cpp)
+            target_link_libraries(test_batched_decode_cuda PRIVATE leaf_execution_cuda)
+            target_link_options(test_batched_decode_cuda PRIVATE "LINKER:--wrap=cublasGemmEx"
+                "LINKER:--wrap=cudaLaunchKernel" "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaMemcpyAsync")
+            add_test(NAME execution.batched_decode_cuda COMMAND test_batched_decode_cuda
+                     "${PROJECT_SOURCE_DIR}/model/Qwen3-0.6B")
+            set_tests_properties(execution.batched_decode_cuda PROPERTIES LABELS "cuda;model")
             add_executable(test_qwen3_workspace_cuda tests/test_qwen3_workspace_cuda.cpp)
             target_link_libraries(test_qwen3_workspace_cuda PRIVATE leaf_execution_cuda)
             target_link_options(test_qwen3_workspace_cuda PRIVATE "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")

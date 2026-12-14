@@ -28,6 +28,11 @@ void require_idle_capture(cudaStream_t stream) {
 // The first long-history step sees 256 keys, including its own append.
 constexpr Pos split_position = cuda::flash_split_min_kv - 1;
 
+constexpr std::size_t batch_width(std::size_t rows) {
+    if (rows < 2 || rows > cuda::batch_detail::max_rows) return 0;
+    return rows <= 2 ? 2 : rows <= 4 ? 4 : 8;
+}
+
 // Kernel arguments are copied by value at submission. Unlike an asynchronous
 // host copy, this cannot observe the next request's position before its turn.
 using Step = cuda::graph_detail::DecodeStep;
@@ -113,6 +118,9 @@ struct CudaQwen3GraphExecutor::Impl {
                  CudaQwen3FlashPagedExecutor, CudaQwen3W8Executor, CudaQwen3W4Executor,
                  CudaQwen3W8PagedExecutor, CudaQwen3W4PagedExecutor> executor;
     std::vector<std::unique_ptr<Bucket>> buckets;
+    const bool batched;
+    cuda::batch_detail::ReplayBuffers io{};
+    std::array<std::unique_ptr<Bucket>, cuda::batch_detail::max_rows + 1> row_buckets{};
     bool failed = false;
 
     template<class Model>
@@ -121,11 +129,12 @@ struct CudaQwen3GraphExecutor::Impl {
          CudaAttentionMode attention, PositionMode mode, KVCachePagedCuda* borrowed = nullptr)
         : stream(s), vocab(config.vocab_size), logits_bytes(checked_multiply(vocab, sizeof(float))),
           tokens(capacity * sizeof(TokenId)), scores(logits_bytes),
-          plan(mode == PositionMode::Dynamic ? slots : 1), device(current_device()),
+          plan(mode == PositionMode::Exact ? 1 : slots), device(current_device()),
           context(std::in_place_type<cuda::BlasContext>, s, workspace.data, workspace_bytes),
           dense(borrowed ? nullptr : std::make_unique<KVCacheCuda>(config.num_hidden_layers,
                 config.num_key_value_heads, config.head_dim, slots, capacity, DType::BF16, device, s)),
-          pages(borrowed), cache(pages ? static_cast<KVCacheGroupCuda&>(*pages) : *dense), buckets(capacity) {
+          pages(borrowed), cache(pages ? static_cast<KVCacheGroupCuda&>(*pages) : *dense), buckets(capacity),
+          batched(mode == PositionMode::Batched) {
         auto& blas = std::get<cuda::BlasContext>(context);
         if constexpr (std::is_same_v<Model, CudaQuantWeights>) {
             // Move out before replacing the variant's active alternative.
@@ -153,12 +162,42 @@ struct CudaQwen3GraphExecutor::Impl {
         check(cudaGetDevice(&ordinal), "query graph device");
         return ordinal;
     }
+    std::size_t batch_capacity(std::size_t capacity) const {
+        if (!batched) return 0;
+        const auto rows = std::min<std::size_t>(plan.size(), cuda::batch_detail::max_rows);
+        return std::min(capacity, batch_width(rows));
+    }
+    template<class E, class Model, class Blas, class Pool>
+    E& bind_executor(const Qwen3Config& config, const Model& weights, Blas& blas,
+                     std::size_t capacity, Pool& pool) {
+        if constexpr (E::supports_batch) {
+            if (const auto width = batch_capacity(capacity))
+                return executor.emplace<E>(config, weights, pool, blas, capacity, width);
+        }
+        return executor.emplace<E>(config, weights, cache, blas, capacity);
+    }
+    template<class E>
+    void capture_batches(E& bound, std::size_t capacity, const cuda::graph_detail::DecodeRecording& owner) {
+        if constexpr (E::supports_batch) {
+            // Bind the pool and table bases, never a request, page ID or live cursor.
+            const auto limit = batch_capacity(capacity);
+            for (std::size_t width = 2; width <= limit; width *= 2) {
+                Recording recording(stream);
+                const auto addresses = bound.record_batch(owner, width);
+                recording.end();
+                if (io.staged && (io.staged != addresses.staged || io.scores != addresses.scores))
+                    throw std::logic_error("batch graph workspace changed during capture");
+                io = addresses;
+                row_buckets[width] = std::make_unique<Bucket>(recording.graph);
+            }
+        }
+    }
     template<class E, class Model, class Blas>
     void bind(const Qwen3Config& config, const Model& weights, Blas& blas, std::size_t capacity,
               std::span<const Pos> positions, PositionMode mode) {
-        auto& bound = executor.emplace<E>(config, weights, cache, blas, capacity);
+        auto& bound = bind_executor<E>(config, weights, blas, capacity, *dense);
         const std::array<Pos, 2> representatives{1, split_position};
-        if (mode == PositionMode::Dynamic) {
+        if (mode != PositionMode::Exact) {
             step = std::make_unique<Allocation>(sizeof(Step));
             positions = std::span(representatives).first(capacity > split_position ? 2 : 1);
         }
@@ -195,10 +234,11 @@ struct CudaQwen3GraphExecutor::Impl {
             cache.release_sequence(scratch);
             buckets[pos] = std::make_unique<Bucket>(recording.graph);
         }
+        if (batched) capture_batches(bound, capacity, cuda::graph_detail::DecodeRecording(*dense));
     }
     template<class E, class Model, class Blas>
     void bind_paged(const Qwen3Config& config, const Model& weights, Blas& blas, std::size_t capacity) {
-        auto& paged = executor.emplace<E>(config, weights, cache, blas, capacity);
+        auto& paged = bind_executor<E>(config, weights, blas, capacity, *pages);
         step = std::make_unique<Allocation>(sizeof(Step));
         const Device gpu{Backend::CUDA, device};
         const std::int64_t one[]{1}, shape[]{1, vocab};
@@ -216,10 +256,11 @@ struct CudaQwen3GraphExecutor::Impl {
             buckets[1] = std::make_unique<Bucket>(recording.graph);
         } catch (...) {
             // Recording has ended before returning its scratch pages to the pool.
-            try { cache.release_sequence(0); } catch (...) { pages->fail_replay(); }
+            try { cache.release_sequence(0); } catch (...) { pages->fail_decode(); }
             throw;
         }
         cache.release_sequence(0);
+        if (batched) capture_batches(paged, capacity, cuda::graph_detail::DecodeRecording(*pages, nullptr));
     }
     ~Impl() {
         cudaSetDevice(device);
@@ -259,10 +300,10 @@ struct CudaQwen3GraphExecutor::Impl {
                 throw std::invalid_argument("invalid paged graph row");
             for (std::size_t j = 0; j < i; ++j)
                 if (b.seq_ids[i] == b.seq_ids[j]) throw std::invalid_argument("duplicate paged sequence");
-            needed += pages->check_graph_row(b.seq_ids[i], b.token_positions[i], b.scheduled_len[i],
+            needed += pages->check_batch_row(b.seq_ids[i], b.token_positions[i], b.scheduled_len[i],
                                              ids[i], b.sample_logits[i] ? &logits[i] : nullptr);
         }
-        pages->check_graph_budget(needed);
+        pages->check_batch_budget(needed);
     }
     bool match(const Batch& b, std::span<const Tensor> ids, std::span<Tensor> logits) {
         if (pages) preflight_pages(b, ids, logits);
@@ -270,8 +311,20 @@ struct CudaQwen3GraphExecutor::Impl {
         if (!n || (!step && n != 1) || b.token_positions.size() != n || b.is_prefill.size() != n ||
             b.sample_logits.size() != n || b.scheduled_len.size() != n || !b.external_blocks.empty() ||
             ids.size() != n || logits.size() != n) return false;
+        bool replay = !batched || n == 1 || row_buckets[batch_width(n)];
         for (std::size_t i = 0; i < n; ++i) {
-            if (b.is_prefill[i] || b.sample_logits[i] != 1 || b.scheduled_len[i] != 1) return false;
+            if (b.is_prefill[i] || b.sample_logits[i] != 1 || b.scheduled_len[i] != 1) replay = false;
+        }
+        if (!replay) {
+            // Borrowed diagnostics can expose pool addresses even during a
+            // mixed prefill or over-limit fallback. Check every cursor first.
+            if (batched && dense) for (std::size_t i = 0; i < n; ++i) {
+                if (!b.is_prefill[i] && b.token_positions[i] <= 0)
+                    throw std::invalid_argument("decode requires a written prefix");
+                (void)dense->check_batch_row(b.seq_ids[i], b.token_positions[i], b.scheduled_len[i],
+                                             ids[i], b.sample_logits[i] ? &logits[i] : nullptr);
+            }
+            return false;
         }
         if (n > plan.size()) throw std::invalid_argument("too many dynamic decode rows");
         // The single owner freezes all slots until the complete batch is
@@ -280,7 +333,10 @@ struct CudaQwen3GraphExecutor::Impl {
             const auto pos = b.token_positions[i];
             const auto* bucket = find(pos);
             if (!bucket && !step) return false;
-            const auto slot = pages ? 0 : dense->decode_slot(b.seq_ids[i], pos);
+            if (batched && (ids[i].rank != -1 || logits[i].rank != -1 || pos <= 0))
+                throw std::invalid_argument("invalid batch graph descriptor");
+            const auto slot = pages ? 0 : batched ? dense->check_batch_row(b.seq_ids[i], pos, 1, ids[i], &logits[i])
+                                                   : dense->decode_slot(b.seq_ids[i], pos);
             if (!step && slot != 0) return false;
             validate_buffers(ids[i], logits[i]);
             if (!bucket) return false;
@@ -299,14 +355,33 @@ struct CudaQwen3GraphExecutor::Impl {
         }
         return true;
     }
+    void replay_batch(const Batch& b, std::span<const Tensor> ids, std::span<Tensor> logits) {
+        cuda::batch_detail::Inputs packet{};
+        const auto n = ids.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto step = pages ? pages->stage_decode(b.seq_ids[i], b.token_positions[i])
+                                    : plan[i].coordinates;
+            packet.rows[i] = {step.position, step.slot_offset};
+            packet.tokens[i] = static_cast<const TokenId*>(ids[i].data);
+        }
+        cuda::batch_detail::stage(packet, io.staged, static_cast<int>(n), stream);
+        check(cudaGraphLaunch(row_buckets[batch_width(n)]->executable, stream), "launch batch decode graph");
+        for (std::size_t i = 0; i < n; ++i)
+            check(cudaMemcpyAsync(logits[i].data, io.scores + i * vocab, logits_bytes, cudaMemcpyDeviceToDevice,
+                                  stream), "scatter batch graph logits");
+        for (std::size_t i = 0; i < n; ++i) {
+            if (pages) pages->commit_decode(b.seq_ids[i], b.token_positions[i]);
+            else dense->commit_replayed_decode(b.seq_ids[i], b.token_positions[i], plan[i].slot);
+        }
+    }
 };
 
 CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const DeviceModelWeights& weights,
     cudaStream_t stream, std::size_t slots, std::size_t capacity, std::span<const Pos> positions,
     CudaAttentionMode attention, PositionMode mode) {
-    if (mode != PositionMode::Exact && mode != PositionMode::Dynamic)
+    if (mode != PositionMode::Exact && mode != PositionMode::Dynamic && mode != PositionMode::Batched)
         throw std::invalid_argument("unknown graph position mode");
-    if (mode == PositionMode::Dynamic && (attention != CudaAttentionMode::FlashFast ||
+    if (mode != PositionMode::Exact && (attention != CudaAttentionMode::FlashFast ||
         !positions.empty() || capacity < 2))
         throw std::invalid_argument("dynamic positions require FlashFast, decode capacity and no exact buckets");
     if (attention != CudaAttentionMode::Naive && attention != CudaAttentionMode::FlashFast)
@@ -330,36 +405,51 @@ void validate_paged(const Qwen3Config& config, const KVCachePagedCuda& cache) {
         throw std::invalid_argument("invalid paged graph configuration");
     require_idle_capture(cache.stream());
 }
-void validate_quantized(const CudaQuantWeights& weights) {
+void validate_quantized(const CudaQuantWeights& weights, CudaQwen3GraphExecutor::PositionMode mode) {
+    using Mode = CudaQwen3GraphExecutor::PositionMode;
+    if (mode != Mode::Dynamic && mode != Mode::Batched)
+        throw std::invalid_argument("quantized decode requires dynamic or batched graphs");
     if (weights.format() != CudaQuantWeights::Format::W8 && weights.format() != CudaQuantWeights::Format::W4LS3)
         throw std::invalid_argument("quantized graph requires W8 or calibrated W4-LS3");
 }
 } // namespace
 
 CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const DeviceModelWeights& weights,
-                                               KVCachePagedCuda& cache) {
+                                               KVCachePagedCuda& cache)
+    : CudaQwen3GraphExecutor(config, weights, cache, PositionMode::Dynamic) {}
+CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const DeviceModelWeights& weights,
+                                               KVCachePagedCuda& cache, PositionMode mode) {
+    if (mode != PositionMode::Dynamic && mode != PositionMode::Batched)
+        throw std::invalid_argument("paged decode requires dynamic or batched graphs");
     validate_paged(config, cache);
     impl_ = std::make_unique<Impl>(config, weights, cache.stream(), cache.replay_slots(), cache.max_tokens(),
-                                  std::span<const Pos>{}, CudaAttentionMode::FlashPaged, PositionMode::Dynamic, &cache);
+                                  std::span<const Pos>{}, CudaAttentionMode::FlashPaged, mode, &cache);
 }
 CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const CudaQuantWeights& weights,
-                                               KVCachePagedCuda& cache) {
-    validate_quantized(weights);
+                                               KVCachePagedCuda& cache)
+    : CudaQwen3GraphExecutor(config, weights, cache, PositionMode::Dynamic) {}
+CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const CudaQuantWeights& weights,
+                                               KVCachePagedCuda& cache, PositionMode mode) {
+    validate_quantized(weights, mode);
     if (weights.device() != cache.device()) throw std::invalid_argument("quantized weights and paged KV device differ");
     validate_paged(config, cache);
     impl_ = std::make_unique<Impl>(config, weights, cache.stream(), cache.replay_slots(), cache.max_tokens(),
-                                  std::span<const Pos>{}, CudaAttentionMode::FlashPaged, PositionMode::Dynamic, &cache);
+                                  std::span<const Pos>{}, CudaAttentionMode::FlashPaged, mode, &cache);
 }
 CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const CudaQuantWeights& weights,
-                                               cudaStream_t stream, std::size_t slots, std::size_t capacity) {
+                                               cudaStream_t stream, std::size_t slots, std::size_t capacity)
+    : CudaQwen3GraphExecutor(config, weights, stream, slots, capacity, PositionMode::Dynamic) {}
+CudaQwen3GraphExecutor::CudaQwen3GraphExecutor(const Qwen3Config& config, const CudaQuantWeights& weights,
+                                               cudaStream_t stream, std::size_t slots, std::size_t capacity,
+                                               PositionMode mode) {
     if (!stream || stream == cudaStreamLegacy || !slots || capacity < 2 || capacity > Qwen3Config::context_limit ||
         config.vocab_size <= 0 || config.num_hidden_layers <= 0 || config.num_key_value_heads <= 0 ||
         config.head_dim <= 0 || weights.device() != Impl::current_device())
         throw std::invalid_argument("invalid quantized graph configuration");
-    validate_quantized(weights);
+    validate_quantized(weights, mode);
     require_idle_capture(stream);
     impl_ = std::make_unique<Impl>(config, weights, stream, slots, capacity, std::span<const Pos>{},
-                                  CudaAttentionMode::FlashFast, PositionMode::Dynamic);
+                                  CudaAttentionMode::FlashFast, mode);
 }
 CudaQwen3GraphExecutor::~CudaQwen3GraphExecutor() = default;
 void CudaQwen3GraphExecutor::prepare_sequence(SeqId id, Pos capacity) {
@@ -375,14 +465,21 @@ std::size_t CudaQwen3GraphExecutor::captured_nodes(Pos position) const noexcept 
     return bucket ? bucket->nodes : 0;
 }
 std::size_t CudaQwen3GraphExecutor::graph_count() const noexcept {
-    return std::count_if(impl_->buckets.begin(), impl_->buckets.end(), [](const auto& b) { return bool(b); });
+    const auto present = [](const auto& b) { return bool(b); };
+    return std::count_if(impl_->buckets.begin(), impl_->buckets.end(), present) +
+           std::count_if(impl_->row_buckets.begin(), impl_->row_buckets.end(), present);
+}
+cuda::ContiguousKVView CudaQwen3GraphExecutor::decode_prefix(std::size_t layer, SeqId id, Pos length) const {
+    impl_->ready();
+    if (!impl_->batched || !impl_->dense) throw std::logic_error("not a contiguous batch graph");
+    return impl_->dense->device_prefix()->view(layer, id, length);
 }
 void CudaQwen3GraphExecutor::synchronize() {
     impl_->ready();
     const auto status = cudaStreamSynchronize(impl_->stream);
     if (status != cudaSuccess) {
         impl_->failed = true;
-        if (impl_->pages) impl_->pages->fail_replay();
+        if (impl_->pages) impl_->pages->fail_decode();
     }
     check(status, "confirm decode stream");
 }
@@ -400,6 +497,10 @@ CudaQwen3GraphExecutor::Path CudaQwen3GraphExecutor::forward_batch(
                 else bound.forward_batch(batch, ids, logits);
             }, state.executor);
             return Path::Eager;
+        }
+        if (state.batched && ids.size() > 1) {
+            state.replay_batch(batch, ids, logits);
+            return Path::Replay;
         }
         // Serial stream order protects the shared input, metadata, logits
         // and layer workspace, including across back-to-back submissions.
@@ -423,7 +524,7 @@ CudaQwen3GraphExecutor::Path CudaQwen3GraphExecutor::forward_batch(
         return Path::Replay;
     } catch (...) {
         state.failed = true; // never submit the eager alternative after a partial submission
-        if (state.pages) state.pages->fail_replay();
+        if (state.pages) state.pages->fail_decode();
         throw;
     }
 }

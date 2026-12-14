@@ -75,6 +75,16 @@ struct KVCacheCuda::Impl final : cuda::ContiguousKVProvider {
     Sequence& sequence(SeqId id){auto i=sequences.find(id);if(i==sequences.end())throw std::out_of_range("unknown CUDA KV sequence");return i->second;}
     const Sequence& sequence(SeqId id)const{auto i=sequences.find(id);if(i==sequences.end())throw std::out_of_range("unknown CUDA KV sequence");return i->second;}
     void ensure_current_device()const{int current=-1;check(cudaGetDevice(&current),"cudaGetDevice");if(current!=device)throw std::invalid_argument("CUDA KV device is not current");}
+    const Sequence& decode_sequence(SeqId id, Pos position) const {
+        ensure_current_device();
+        const auto& s = sequence(id);
+        if (position < 0 || static_cast<std::uint64_t>(position) >= s.capacity)
+            throw std::length_error("decode exceeds prepared CUDA KV capacity");
+        if (!std::ranges::all_of(s.written, [position](std::size_t n) {
+                return n == static_cast<std::size_t>(position);
+            })) throw std::invalid_argument("decode requires matching all-layer cursors");
+        return s;
+    }
     cuda::ContiguousKVView view(std::size_t layer, SeqId id, Pos len) const override {
         ensure_current_device();
         require_eager(stream);
@@ -146,6 +156,43 @@ const cuda::ContiguousKVProvider* KVCacheCuda::device_prefix() {
     require_eager(impl_->stream);
     return impl_.get();
 }
+void KVCacheCuda::check_decode_row(SeqId id, Pos position, const Tensor& input, const Tensor& output) const {
+    require_eager(impl_->stream);
+    if (!position) throw std::invalid_argument("batched decode requires a written prefix");
+    (void)check_batch_row(id, position, 1, input, &output);
+}
+std::size_t KVCacheCuda::check_batch_row(SeqId id, Pos position, Pos length,
+                                        const Tensor& input, const Tensor* output) const {
+    const auto& seq = impl_->decode_sequence(id, position);
+    if (length <= 0 || static_cast<std::uint64_t>(length) > seq.capacity - static_cast<std::size_t>(position))
+        throw std::length_error("batch exceeds prepared CUDA KV capacity");
+    const auto pool = reinterpret_cast<std::uintptr_t>(impl_->storage);
+    const auto extent = impl_->prefix(seq, 0, position).pool_bytes;
+    for (const auto* t : {&input, output}) {
+        if (!t) continue;
+        const auto p = reinterpret_cast<std::uintptr_t>(t->data);
+        const auto bytes = tensor_byte_size(t->dtype, t->shape);
+        if (!p || bytes > std::numeric_limits<std::uintptr_t>::max() - p ||
+            (p < pool ? pool - p < bytes : p - pool < extent))
+            throw std::invalid_argument("invalid or overlapping contiguous KV I/O range");
+    }
+    return seq.slot;
+}
+
+cuda::batch_detail::DenseKV KVCacheCuda::decode_layout(const cuda::batch_detail::Row* rows) const {
+    return {static_cast<std::uint16_t*>(impl_->storage), impl_->max_tokens * impl_->heads * impl_->dim,
+            rows, false, false};
+}
+std::size_t KVCacheCuda::slot_offset(SeqId id) const {
+    // Allocation covers all layers and both planes of each slot.
+    return impl_->offset(impl_->sequence(id), 0, 0, 0) / sizeof(std::uint16_t);
+}
+void KVCacheCuda::commit_rows(std::span<const SeqId> ids, std::span<const Pos> positions) {
+    // Single owner: every cursor was validated before staging. The submitted
+    // writes are visible to a following batch on the same stream.
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        std::ranges::fill(impl_->sequence(ids[i]).written, static_cast<std::size_t>(positions[i]) + 1);
+}
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 namespace {
 __global__ void append_decode(const cuda::graph_detail::DecodeStep* step,
@@ -185,14 +232,7 @@ void KVCacheCuda::record_dynamic_append(const cuda::graph_detail::DecodeRecordin
 }
 
 std::size_t KVCacheCuda::decode_slot(SeqId id, Pos position) const {
-    impl_->ensure_current_device();
-    const auto& sequence = impl_->sequence(id);
-    if (position < 0 || static_cast<std::uint64_t>(position) >= sequence.capacity)
-        throw std::length_error("replay exceeds prepared CUDA KV capacity");
-    if (!std::ranges::all_of(sequence.written, [position](std::size_t n) {
-            return n == static_cast<std::size_t>(position);
-        })) throw std::invalid_argument("replay requires all layer cursors at the decode position");
-    return sequence.slot;
+    return impl_->decode_sequence(id, position).slot;
 }
 
 cuda::graph_detail::DecodeStep KVCacheCuda::decode_step(std::size_t slot, Pos position) const {

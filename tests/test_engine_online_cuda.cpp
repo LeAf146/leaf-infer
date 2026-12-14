@@ -47,7 +47,7 @@ void expect_poll(leaf::CudaQwen3Engine& engine,bool executed,std::vector<leaf::S
     require(result.batch_executed==executed&&result.completed==completed,"online poll batch/completion mismatch");
 }
 #ifdef LEAF_ENABLE_CUDA_GRAPH
-void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eager) {
+void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eager, bool batched) {
     using namespace leaf;
     const auto prompt = [](int size, TokenId seed = 9707) {
         std::vector<TokenId> tokens;
@@ -65,7 +65,9 @@ void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eag
         auto stop = config;
         require(reference[0][0] != reference[0][1], "EOS fixture is ambiguous");
         stop.eos_tokens = {reference[0][1]};
-        CudaQwen3DynamicGraphEngine early(stop, model, {1, 256, false, 0});
+        DynamicGraphOptions single{1, 256, false, 0};
+        single.batch_decode = batched;
+        CudaQwen3DynamicGraphEngine early(stop, model, single);
         early.submit_request(short_row);
         require(early.poll().completed.empty(), "EOS before decode");
         require(early.poll().completed == std::vector<SeqId>{3} && early.stats().replay_rows == 1,
@@ -75,7 +77,10 @@ void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eag
         require(early.take_result(3) == std::vector<TokenId>(reference[0].begin(), reference[0].begin()+2) &&
                 early.take_result(1) == std::vector<TokenId>{reference[0][0]}, "EOS output drift");
     }
-    CudaQwen3DynamicGraphEngine engine(config, model, {2, 256, true, 1});
+    DynamicGraphOptions options{2, 256, true, 1};
+    require(!options.batch_decode, "default changed to whole-batch replay");
+    options.batch_decode = batched;
+    CudaQwen3DynamicGraphEngine engine(config, model, options);
 #ifdef LEAF_TRACE_ONLINE_GRAPH
     const auto allocated = trace::allocations;
 #endif
@@ -87,10 +92,11 @@ void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eag
         const auto result = engine.poll();
         require(result.batch_executed && result.completed == done, "dynamic poll completion");
         const auto after = engine.stats();
-        require(after.buckets == 2 && after.replay_rows == prior.replay_rows + rows &&
+        require(after.buckets == (batched ? 3U : 2U) && after.replay_rows == prior.replay_rows + rows &&
                 after.replay_batches == prior.replay_batches + (rows != 0), "wrong committed graph count");
 #ifdef LEAF_TRACE_ONLINE_GRAPH
-        require(trace::launches == before + rows && trace::allocations == allocated, "unexpected launches or allocation");
+        require(trace::launches == before + (batched ? (rows != 0) : rows) && trace::allocations == allocated,
+                "unexpected launches or allocation");
 #endif
     };
     engine.submit_request(short_row);
@@ -121,7 +127,15 @@ void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eag
     require(engine.take_result(1) == std::vector<TokenId>(reference[0].begin(), reference[0].begin()+2) &&
             engine.take_result(7) == std::vector<TokenId>(reference[0].begin(), reference[0].begin()+3), "recycled slot drift");
     require(engine.stats().replay_rows == 2 && engine.stats().eager_decode_rows == 1, "session counters leaked");
-    require(engine.generate_batch(initial) == reference && engine.stats().replay_rows == 8, "finite after drain");
+#ifdef LEAF_TRACE_ONLINE_GRAPH
+    const auto before_finite = trace::launches;
+#endif
+    require(engine.generate_batch(initial) == reference && engine.stats().replay_rows == 8 &&
+            engine.stats().replay_batches == 4 && engine.stats().eager_decode_rows == 1, "finite after drain");
+#ifdef LEAF_TRACE_ONLINE_GRAPH
+    require(trace::launches - before_finite == (batched ? 4U : 8U) && trace::allocations == allocated,
+            "finite graph launch count or forward allocation");
+#endif
     engine.submit_request({42, prompt(1), 0});
     const auto idle = engine.poll();
     require(!idle.batch_executed && idle.completed == std::vector<SeqId>{42} && !engine.stats().replay_rows,
@@ -131,15 +145,100 @@ void dynamic_queue(const leaf::Qwen3Config& config, const auto& model, auto& eag
     engine.submit_request({7, prompt(6), 3});
     tick(0);
     const auto successes = trace::launches;
-    trace::reject_nth = 2;
-    expect_error<std::runtime_error>([&]{(void)engine.poll();}, "second launch didn't fail");
-    require(!trace::reject_nth && trace::launches == successes + 1 && !engine.stats().replay_rows,
+    trace::reject_nth = batched ? 1 : 2;
+    expect_error<std::runtime_error>([&]{(void)engine.poll();}, "graph launch didn't fail");
+    require(!trace::reject_nth && trace::launches == successes + !batched && !engine.stats().replay_rows,
             "partial batch committed or retried");
     expect_error<std::logic_error>([&]{(void)engine.poll();}, "poll after failure");
     expect_error<std::logic_error>([&]{engine.submit_request({8, prompt(6), 1});}, "submit after failure");
 #endif
     require(engine.take_result(42).empty(), "lost completed result");
-    std::cout << "dynamic online: mixed fallback, 8+2 online and 8 finite replay rows, stable KV reuse\n";
+    std::cout << (batched ? "batch" : "row") << " graph: mixed fallback, 8+2 online and 8 finite rows, stable KV reuse\n";
+}
+
+void changing_widths(const leaf::Qwen3Config& config, const auto& model, auto& eager, bool group) {
+    using namespace leaf;
+    const std::vector<TokenId> prompt{9707, 13, 9707, 13, 9707, 13};
+    const Request longest{81, prompt, 7};
+    const auto expected = eager.generate_batch(std::span(&longest, 1)).front();
+    require(expected.size() == 7, "unexpected EOS in shrinking batch");
+    DynamicGraphOptions options{4, 256, true, 0, true};
+    require(!options.group_mixed_decode, "mixed grouping must be opt-in");
+    options.group_mixed_decode = group;
+    CudaQwen3DynamicGraphEngine engine(config, model, options);
+    require(engine.stats().buckets == 4, "missing single-row or multirow bucket");
+    const Request requests[]{{13, prompt, 5}, {7, prompt, 6}, longest, {5, prompt, 2}};
+#ifdef LEAF_TRACE_ONLINE_GRAPH
+    const auto allocated = trace::allocations;
+    const auto before = trace::launches;
+#endif
+    for (int i = 0; i < 3; ++i) engine.submit_request(requests[i]);
+    const int widths[]{0, 3, group ? 3 : 0, 4, 3, 2, 1};
+    const SeqId done[]{5, 13, 7, 81};
+    for (int step = 0; step < 7; ++step) {
+        if (step == 2) engine.submit_request(requests[3]);
+        const auto prior = engine.stats();
+        const auto event = engine.poll();
+        const auto now = engine.stats();
+        require(event.batch_executed && now.replay_rows == prior.replay_rows + widths[step] &&
+                now.replay_batches == prior.replay_batches + (widths[step] != 0) &&
+                now.eager_decode_rows == (group || step < 2 ? 0U : 3U) &&
+                now.mixed_replay_rows == (group && step >= 2 ? 3U : 0U) &&
+                now.mixed_replay_batches == (group && step >= 2 ? 1U : 0U),
+                "wrong late-arrival fallback or batch width");
+        if (step < 3) require(event.completed.empty(), "premature completion");
+        else require(event.completed == std::vector<SeqId>{done[step - 3]}, "shrinking completion order");
+#ifdef LEAF_TRACE_ONLINE_GRAPH
+        require(trace::launches == before + now.replay_batches && trace::allocations == allocated,
+                "unexpected SDK launch count per poll");
+#endif
+    }
+    for (const auto& r : requests) {
+        require(engine.take_result(r.id) == std::vector<TokenId>(expected.begin(), expected.begin() + r.max_new_tokens),
+                "late arrival or shrinking batch changed tokens");
+    }
+    require(!engine.has_online_requests() && engine.stats().replay_rows == (group ? 16U : 13U) &&
+            engine.stats().replay_batches == (group ? 6U : 5U), "online session did not drain");
+    std::cout << "late arrival: pure widths=3,4,3,2,1 grouped=" << group
+              << " graph_batches=" << engine.stats().replay_batches << " rows=" << engine.stats().replay_rows << '\n';
+    if (!group) return;
+
+    // With two short prompts the third row spans three chunks. The first
+    // mixed step has no sample for that row and the second one does.
+    auto long_prompt = prompt;
+    while (long_prompt.size() < 512) long_prompt.push_back(long_prompt.size() % 2 ? 13 : 9707);
+    const Request set[]{{6, prompt, 6}, {5, prompt, 5}, {1, long_prompt, 3}};
+    const auto result = engine.generate_batch(set);
+    require(result.size() == 3 && result[0] == std::vector<TokenId>(expected.begin(), expected.begin() + 6) &&
+            result[1] == std::vector<TokenId>(expected.begin(), expected.begin() + 5) &&
+            result[2] == std::vector<TokenId>{9707, 13, 9707}, "partial/final prefill output order changed");
+    const auto counts = engine.stats();
+    require(counts.mixed_replay_batches == 2 && counts.mixed_replay_rows == 4 &&
+            !counts.eager_decode_rows && counts.replay_rows == 11 && counts.replay_batches == 5,
+            "finite mixed subgroup accounting");
+#ifdef LEAF_TRACE_ONLINE_GRAPH
+    require(trace::launches == before + 11 && trace::allocations == allocated, "unexpected finite work");
+    engine.submit_request(requests[0]);
+    engine.submit_request(requests[1]);
+    require(engine.poll().completed.empty(), "unexpected short prompt completion");
+    engine.submit_request(set[2]);
+    const auto successes = trace::launches;
+    trace::reject_nth = 1;
+    expect_error<std::runtime_error>([&]{(void)engine.poll();}, "mixed launch failure not propagated");
+    expect_error<std::logic_error>([&]{(void)engine.poll();}, "failed mixed batch retried");
+    require(!trace::reject_nth && trace::launches == successes && !engine.stats().replay_rows &&
+            !engine.stats().mixed_replay_batches, "failed mixed submission counted as completed");
+#endif
+}
+
+void check_graph_engines(const leaf::Qwen3Config& config, const auto& model, auto& eager) {
+    dynamic_queue(config, model, eager, false);
+    dynamic_queue(config, model, eager, true);
+    changing_widths(config, model, eager, false);
+    changing_widths(config, model, eager, true);
+    expect_error<std::invalid_argument>([&]{
+        leaf::CudaQwen3DynamicGraphEngine invalid(config, model, {4, 256, true, 0, false, true});
+    }, "mixed grouping accepted without batch graphs");
 }
 #endif
 }
@@ -161,7 +260,7 @@ int main(int argc,char** argv){
                 const Host mapped(argv[3], config);
                 const CudaQuantWeights weights(mapped.weights(), 0, cudaStreamPerThread);
                 Engine eager(config, weights, 2, 256, true);
-                dynamic_queue(config, weights, eager);
+                check_graph_engines(config, weights, eager);
             };
             const std::string_view mode(argv[2]);
             if (mode == "--w8") run.operator()<MappedW8ModelWeights, CudaQwen3W8Engine>();
@@ -267,7 +366,7 @@ int main(int argc,char** argv){
         }
 #ifdef LEAF_ENABLE_CUDA_GRAPH
         CudaQwen3FastFlashEngine eager(config, weights.weights(), tokenizer, 0, 2, 256, true);
-        dynamic_queue(config, weights.weights(), eager);
+        check_graph_engines(config, weights.weights(), eager);
 #endif
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

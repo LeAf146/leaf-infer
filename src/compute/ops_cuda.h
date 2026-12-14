@@ -36,6 +36,12 @@ private:
 // The caller keeps the same CUDA device current and the stream alive.
 void matmul(BlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output);
 
+// Small BF16 decode GEMM [B,K] x [N,K]^T -> [B,N], B=2..8. Each
+// weight is shared by every active row. FP32 partials, one BF16 rounding.
+enum class DecodeReduction { HalfWarp, Warp };
+void decode_projection(BlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output,
+                       DecodeReduction reduction = DecodeReduction::HalfWarp);
+
 // Same last-dimension RMSNorm semantics as the CPU reference. Supports
 // FP32/BF16 with FP32 statistics; caller keeps the device and stream valid.
 void rms_norm(const Tensor& input, const Tensor& weight, float epsilon, Tensor& output,

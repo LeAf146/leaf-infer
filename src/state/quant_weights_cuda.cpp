@@ -27,7 +27,6 @@ struct Upload {
 
 struct CudaQuantWeights::Impl {
     int device;
-    Format format = Format::W8;
     void* storage = nullptr;
     std::size_t bytes = 0;
     DeviceQuantModel model;
@@ -36,7 +35,7 @@ struct CudaQuantWeights::Impl {
     template<class Model>
     Impl(const Model& host, int ordinal, cudaStream_t stream) : device(ordinal) {
         constexpr bool w4 = std::is_same_v<Model, W4ModelWeights>;
-        if constexpr (w4) format = host.ls3 ? Format::W4LS3 : Format::W4;
+        if constexpr (w4) model.format = host.ls3 ? Format::W4LS3 : Format::W4;
         constexpr auto group = w4 ? quant::w4_group_size : quant::group_size;
         int current = -1;
         check(cudaGetDevice(&current), "query quantized weight device");
@@ -124,5 +123,5 @@ CudaQuantWeights::~CudaQuantWeights() = default;
 const DeviceQuantModel& CudaQuantWeights::weights() const noexcept { return impl_->model; }
 std::size_t CudaQuantWeights::bytes() const noexcept { return impl_->bytes; }
 int CudaQuantWeights::device() const noexcept { return impl_->device; }
-CudaQuantWeights::Format CudaQuantWeights::format() const noexcept { return impl_->format; }
+CudaQuantWeights::Format CudaQuantWeights::format() const noexcept { return impl_->model.format; }
 } // namespace leaf

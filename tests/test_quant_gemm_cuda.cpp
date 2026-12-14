@@ -40,9 +40,9 @@ Bits pack(float x) {
     return static_cast<Bits>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
 }
 
-// Single-row accumulation uses FP32 dequantization. The cuBLAS path uses
-// BF16-rounded weights. Use FP64 dot products to isolate accumulation error.
-template<bool W4>
+// Direct decode uses FP32 dequantization. Prefill rounds each weight to
+// BF16 before cuBLAS. Use FP64 dot products to isolate accumulation error.
+template<bool W4, bool Decode = false>
 void exercise(cuda::QuantBlasContext& blas, int m, int n, int k, bool offset = false) {
     constexpr auto project = W4 ? cuda::matmul_w4 : cuda::matmul_w8;
     constexpr int group = W4 ? 32 : 128, limit = W4 ? 7 : 127;
@@ -79,20 +79,44 @@ void exercise(cuda::QuantBlasContext& blas, int m, int n, int k, bool offset = f
     check(cudaMemsetAsync(out.data, 0xff, fp.size() * 4, stream));
     check(cudaMemsetAsync(narrow.data, 0xff, bf.size() * 2, stream));
     check(cudaMemsetAsync(scratch.data, 0xff, rounded.size() * 2, stream));
-    project(blas, input, weight, out, m == 1 ? nullptr : &scratch);
-    project(blas, input, weight, narrow, m == 1 ? nullptr : &scratch);
+    const bool direct = Decode || m == 1;
+    if constexpr (Decode) {
+        constexpr auto decode = W4 ? cuda::decode_w4 : cuda::decode_w8;
+        decode(blas, input, weight, out);
+        decode(blas, input, weight, narrow);
+    } else {
+        project(blas, input, weight, out, m == 1 ? nullptr : &scratch);
+        project(blas, input, weight, narrow, m == 1 ? nullptr : &scratch);
+    }
     check(cudaMemcpyAsync(fp.data(), out.data, fp.size() * 4, cudaMemcpyDeviceToHost, stream));
     check(cudaMemcpyAsync(bf.data(), narrow.data, bf.size() * 2, cudaMemcpyDeviceToHost, stream));
     check(cudaMemcpyAsync(rounded.data(), scratch.data, rounded.size() * 2, cudaMemcpyDeviceToHost, stream));
     check(cudaStreamSynchronize(stream));
+    if constexpr (Decode) {
+        const std::int64_t xr[]{1, k}, yr[]{1, n};
+        for (int r = 0; r < m; ++r) {
+            const Tensor row{static_cast<Bits*>(input.data) + r * k, DType::BF16, xr, gpu};
+            Tensor wide{static_cast<float*>(out.data) + r * n, DType::F32, yr, gpu};
+            Tensor small{static_cast<Bits*>(narrow.data) + r * n, DType::BF16, yr, gpu};
+            project(blas, row, weight, wide, nullptr);
+            project(blas, row, weight, small, nullptr);
+        }
+        std::vector<float> serial(fp.size());
+        std::vector<Bits> bits(bf.size());
+        check(cudaMemcpyAsync(serial.data(), out.data, fp.size() * 4, cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(bits.data(), narrow.data, bf.size() * 2, cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        require(bits == bf && !std::memcmp(serial.data(), fp.data(), fp.size() * sizeof(float)),
+                "batched decode differs from independent single-row GEMV");
+    }
     for (int r = 0; r < m; ++r) {
         for (int col = 0; col < n; ++col) {
             double exact = 0, mass = 0;
             for (int d = 0; d < k; ++d) {
                 const auto i = col * k + d;
                 const auto value = q[i] * scales[col * groups + d / group];
-                require(rounded[i] == (m == 1 ? Bits{0xffff} : pack(value)), "incorrect weight expansion");
-                const double term = static_cast<double>(unpack(x[r * k + d])) * (m == 1 ? value : unpack(pack(value)));
+                require(rounded[i] == (direct ? Bits{0xffff} : pack(value)), "incorrect weight expansion");
+                const double term = static_cast<double>(unpack(x[r * k + d])) * (direct ? value : unpack(pack(value)));
                 exact += term;
                 mass += std::abs(term);
             }
@@ -141,6 +165,17 @@ void packed_ranges(cuda::QuantBlasContext& blas) {
     check(cudaStreamSynchronize(blas.stream()));
     std::fill_n(host.data() + 68, 8, std::byte{});
     require(copy == host, "packed W4 projection damaged adjacent storage");
+    // The second activation row starts at an unaligned BF16 vector address.
+    const std::int64_t batch_x[]{2, 33}, batch_y[]{2, 4};
+    x.shape = batch_x;
+    y.shape = batch_y;
+    std::fill_n(host.data() + 68, 16, std::byte{0xff});
+    check(cudaMemcpyAsync(p, host.data(), host.size(), cudaMemcpyHostToDevice, blas.stream()));
+    cuda::decode_w4(blas, x, w, y);
+    check(cudaMemcpyAsync(copy.data(), p, copy.size(), cudaMemcpyDeviceToHost, blas.stream()));
+    check(cudaStreamSynchronize(blas.stream()));
+    std::fill_n(host.data() + 68, 16, std::byte{});
+    require(copy == host, "packed W4 batch wrote outside the output");
 }
 
 template<bool W4>
@@ -161,6 +196,22 @@ void invalid(cuda::QuantBlasContext& blas) {
         throw std::runtime_error("bad quantized input accepted");
     };
     reject(x, w, y, nullptr);
+    {
+        constexpr auto decode = W4 ? cuda::decode_w4 : cuda::decode_w8;
+        const auto reject_decode = [&](Tensor input, Tensor output) {
+            try { decode(blas, input, w, output); }
+            catch (const std::invalid_argument&) { return; }
+            throw std::runtime_error("bad quantized decode accepted");
+        };
+        for (int m : {1, 9}) {
+            const std::int64_t xi[]{m, 128}, yi[]{m, 4};
+            reject_decode({base + 1280, DType::BF16, xi, gpu}, {base + 3700, DType::BF16, yi, gpu});
+        }
+        for (auto* p : {w.data, x.data, scales.data}) reject_decode(x, {p, DType::BF16, ys, gpu});
+        meta.group_size = W4 ? 128 : 32;
+        reject_decode(x, y);
+        meta.group_size = group;
+    }
     Tensor bad = tmp; bad.data = w.data; reject(x, w, y, &bad);
     bad = tmp; bad.data = scales.data; reject(x, w, y, &bad);
     bad = tmp; bad.data = x.data; reject(x, w, y, &bad);
@@ -197,6 +248,10 @@ void checkpoint(const std::filesystem::path& dir, const std::filesystem::path& p
     const Host check_file(path, cfg);
     const auto& src = check_file.weights();
     const auto& dst = device->weights();
+    if constexpr (W4) {
+        const auto format = src.ls3 ? CudaQuantWeights::Format::W4LS3 : CudaQuantWeights::Format::W4;
+        require(dst.format == format && device->format() == format, "lost W4 calibration metadata");
+    } else require(dst.format == CudaQuantWeights::Format::W8, "wrong W8 model format");
     require(device->device() == 0 && dst.layers.size() == src.layers.size() && &dst.lm_head() == &dst.embedding,
             "invalid quantized ownership or tied head");
     std::size_t total = 0, projections = 0;
@@ -259,6 +314,16 @@ int main(int argc, char** argv) {
             exercise<false>(blas, m, 9, 256, true);
             exercise<true>(blas, m, 9, 256, true);
         }
+        for (int m = 2; m <= 8; ++m) {
+            for (int k : {1, 31, 127, 128, 129, 255, 256, 1024, 2048, 3072})
+                exercise<false, true>(blas, m, 17, k);
+            exercise<false, true>(blas, m, 9, 256, true);
+            for (int k : {1, 2, 3, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 1024, 2048, 3072})
+                exercise<true, true>(blas, m, 17, k);
+            exercise<true, true>(blas, m, 9, 256, true);
+        }
+        std::cout << "W8 batched decode: 77 shapes exact vs serial FP32 and BF16\n";
+        std::cout << "W4 batched decode: 126 shapes exact vs serial FP32 and BF16\n";
         invalid<false>(blas);
         invalid<true>(blas);
         packed_ranges(blas);

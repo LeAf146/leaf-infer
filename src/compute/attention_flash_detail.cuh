@@ -2,6 +2,7 @@
 
 #include "ops_cuda.h"
 #include "contiguous_kv_cuda.h"
+#include "decode_batch_cuda.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -35,6 +36,9 @@ __device__ inline float warp_sum(float x) {
 }
 
 __device__ inline int visible_length(int length) { return length; }
+__device__ inline int visible_length(const batch_detail::Row* row) {
+    return static_cast<int>(row->position) + 1;
+}
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 __device__ inline int visible_length(const graph_detail::DecodeStep* step) {
     return static_cast<int>(step->position) + 1;
@@ -45,10 +49,27 @@ __device__ inline int visible_length(const graph_detail::DecodeStep* step) {
 // loads of K and V but have independent dot products and softmax states.
 // No score array grows with kv_len. Inactive warps still stage KV and take
 // both barriers, including for the last partial tile of queries.
-template<int HeadDim, int HeadsPerBlock, class T, class Layout, class Length>
+template<int HeadDim, int HeadsPerBlock, bool SplitLongRows = false, class T, class Layout, class Length>
 __global__ void flash_kernel(const T* q, Layout layout, T* output,
                              int q_len, Length length, int q_heads, int kv_heads,
                              int runtime_dim, float scale, bool causal) {
+    if constexpr (std::is_same_v<Length, const batch_detail::Row*>) {
+        length += blockIdx.z;
+        if (length->position < 0) {
+            // No slot belongs to padding. Clear the private activation before
+            // downstream fixed-width projections, without touching any KV.
+            const auto base = (static_cast<std::size_t>(blockIdx.z) * q_heads + blockIdx.x) * runtime_dim;
+            if (threadIdx.x < static_cast<unsigned>(runtime_dim)) output[base + threadIdx.x] = static_cast<T>(0.0f);
+            return;
+        }
+        // Uniform across the CTA, before any cooperative load or barrier.
+        if constexpr (SplitLongRows) {
+            if (visible_length(length) >= flash_split_min_kv) return;
+        }
+        const auto offset = static_cast<std::size_t>(blockIdx.z) * q_heads * runtime_dim;
+        q += offset;
+        output += offset;
+    }
     const int kv_len = visible_length(length);
     if constexpr (std::is_pointer_v<Length>) layout.select_slot(length->slot_offset);
     static_assert(HeadDim >= 0 && HeadDim <= max_dim);

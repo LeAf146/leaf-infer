@@ -1,6 +1,7 @@
 #include "engine_prefix_cuda.h"
 
 #include "kv_cache_prefix_cuda.h"
+#include "kv_cache_paged_cuda.h"
 #include "sampler_cuda.h"
 #include "prefix_admission.h"
 #ifdef LEAF_ENABLE_CUDA_GRAPH
@@ -33,8 +34,10 @@ const Qwen3Config& validate(const Qwen3Config& config,const auto& weights,
         throw std::invalid_argument("invalid Prefix Engine configuration");
     switch (options.execution) {
         case PrefixExecution::Naive:
-        case PrefixExecution::FlashPaged: break;
+        case PrefixExecution::FlashPaged:
+        case PrefixExecution::FlashPagedBatch: break;
         case PrefixExecution::FlashPagedGraph:
+        case PrefixExecution::FlashPagedBatchGraph:
 #ifndef LEAF_ENABLE_CUDA_GRAPH
             throw std::invalid_argument("Prefix graph requires ENABLE_CUDA_GRAPH=ON");
 #else
@@ -50,7 +53,7 @@ const Qwen3Config& validate(const Qwen3Config& config, const CudaQuantWeights& o
     if (owner.format() != CudaQuantWeights::Format::W8 && owner.format() != CudaQuantWeights::Format::W4LS3)
         throw std::invalid_argument("quantized Prefix requires W8 or calibrated W4-LS3");
     if (options.execution == PrefixExecution::Naive)
-        throw std::invalid_argument("quantized Prefix requires FlashPaged or FlashPagedGraph");
+        throw std::invalid_argument("quantized Prefix requires a paged FLASH mode");
     return validate(config, owner.weights(), options, device, active, batch);
 }
 class Stream {
@@ -119,19 +122,30 @@ struct CudaQwen3PrefixEngine::Impl {
          online(c.eos_tokens,Qwen3Config::context_limit,active,active,batch,chunks),
          waiting(options.max_queued_requests,options.max_bypasses,batch){
 #ifdef LEAF_ENABLE_CUDA_GRAPH
-        if (options.execution == PrefixExecution::FlashPagedGraph) {
-            graph = std::make_unique<CudaQwen3GraphExecutor>(c, weights, cache.graph_pool());
+        if (options.execution == PrefixExecution::FlashPagedGraph ||
+            options.execution == PrefixExecution::FlashPagedBatchGraph) {
+            using Mode = CudaQwen3GraphExecutor::PositionMode;
+            const auto mode = options.execution == PrefixExecution::FlashPagedBatchGraph ? Mode::Batched : Mode::Dynamic;
+            graph = std::make_unique<CudaQwen3GraphExecutor>(c, weights, cache.execution_pool(), mode);
         } else
 #endif
         if constexpr (std::is_same_v<Model, CudaQuantWeights>) {
             auto& context = blas.emplace<cuda::QuantBlasContext>(stream.get());
+            const auto bind = [&]<class E>() {
+                if (options.execution == PrefixExecution::FlashPagedBatch)
+                    eager.emplace<E>(c, weights.weights(), cache.execution_pool(), context,
+                        Qwen3Config::context_limit, std::min<std::size_t>(active, cuda::batch_detail::max_rows));
+                else eager.emplace<E>(c, weights.weights(), cache, context);
+            };
             if (weights.format() == CudaQuantWeights::Format::W8)
-                eager.emplace<CudaQwen3W8PagedExecutor>(c, weights.weights(), cache, context);
-            else
-                eager.emplace<CudaQwen3W4PagedExecutor>(c, weights.weights(), cache, context);
+                bind.template operator()<CudaQwen3W8PagedExecutor>();
+            else bind.template operator()<CudaQwen3W4PagedExecutor>();
         } else {
             auto& context = blas.emplace<cuda::BlasContext>(stream.get());
-            if (options.execution == PrefixExecution::FlashPaged)
+            if (options.execution == PrefixExecution::FlashPagedBatch)
+                eager.emplace<CudaQwen3FlashPagedExecutor>(c, weights, cache.execution_pool(), context,
+                    Qwen3Config::context_limit, std::min<std::size_t>(active, cuda::batch_detail::max_rows));
+            else if (options.execution == PrefixExecution::FlashPaged)
                 eager.emplace<CudaQwen3FlashPagedExecutor>(c, weights, cache, context);
             else
                 eager.emplace<CudaQwen3Executor>(c, weights, cache, context);

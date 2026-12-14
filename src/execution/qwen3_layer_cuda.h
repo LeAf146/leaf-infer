@@ -25,9 +25,9 @@ template<ResidualNormMode, CudaAttentionMode, CudaWeightMode>
 class CudaQwen3ExecutorT;
 
 namespace cuda::graph_detail { class DecodeRecording; }
+class KVCachePagedCuda;
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 class CudaQwen3GraphExecutor;
-class KVCachePagedCuda;
 namespace cuda::graph_detail {
 // The graph owner authorizes capture only for its isolated scratch sequence.
 class DecodeRecording final {
@@ -58,6 +58,8 @@ class CudaQwen3LayerT {
 public:
     using Weights = std::conditional_t<quantized, DeviceQuantLayer, DeviceLayerWeights>;
     using Context = std::conditional_t<quantized, cuda::QuantBlasContext, cuda::BlasContext>;
+    static constexpr bool supports_batch = Mode == ResidualNormMode::Separate &&
+        (Attention == CudaAttentionMode::FlashFast || Attention == CudaAttentionMode::FlashPaged);
     CudaQwen3LayerT(const Qwen3Config& config, const Weights& weights,
                     std::size_t layer_index, KVCacheGroupCuda& kv, Context& blas,
                     std::size_t max_tokens = Qwen3Config::context_limit);
@@ -70,9 +72,13 @@ public:
     void forward(SeqId seq_id, Pos position, const Tensor& hidden_in, Tensor& hidden_out);
 
 private:
-    // Only the matching serial executor can lend storage. Public construction
+    // Only the matching executor can lend storage. Public construction
     // keeps an independent allocation, including for standalone layer tests.
     friend class CudaQwen3ExecutorT<Mode, Attention, Format>;
+    using DecodeLayout = std::conditional_t<Attention == CudaAttentionMode::FlashPaged,
+                                            cuda::batch_detail::PagedRows, cuda::batch_detail::DenseKV>;
+    void decode_rows(const DecodeLayout& layout, const Tensor& input, Tensor& output,
+                     const cuda::graph_detail::DecodeRecording* capture = nullptr) requires supports_batch;
     static std::size_t scratch_bytes(const Qwen3Config& config, std::size_t max_tokens);
     CudaQwen3LayerT(const Qwen3Config& config, const Weights& weights,
                     std::size_t layer_index, KVCacheGroupCuda& kv, Context& blas,

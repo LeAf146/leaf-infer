@@ -92,9 +92,19 @@ struct DynamicGraphOptions {
     std::size_t max_batch_tokens = Qwen3Config::context_limit;
     bool chunked_prefill = false;
     std::size_t max_queued_requests = 16;
+    // Opt in at construction. Keep the single-row graphs; replay pure decode
+    // batches of 2..8 rows once. Mixed or larger batches use eager fallback.
+    bool batch_decode = false;
+    // With batch_decode, optionally replay the decode subset of mixed batches
+    // of up to eight rows. A lone decode still uses the whole-batch fallback.
+    bool group_mixed_decode = false;
 };
 struct DynamicGraphStats {
+    // replay_rows counts valid requests, not padded lanes. Successful SDK
+    // launches equal replay_batches in batch mode, replay_rows otherwise.
     std::size_t buckets = 0, replay_batches = 0, replay_rows = 0, eager_decode_rows = 0;
+    // Subsets of replay_batches and replay_rows, not additional work.
+    std::size_t mixed_replay_batches = 0, mixed_replay_rows = 0;
 };
 
 // Tokenized FlashFast generation. The config and device weights are borrowed.

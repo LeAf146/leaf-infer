@@ -403,7 +403,32 @@ std::size_t KVCachePagedCuda::replay_slots() const {
     return impl_->max_sequences;
 }
 
-std::size_t KVCachePagedCuda::check_graph_row(SeqId id, Pos pos, Pos length,
+cuda::graph_detail::DecodeStep KVCachePagedCuda::stage_decode(SeqId id, Pos pos) {
+    return {pos, stage_table_row(id, pos)};
+}
+#endif
+
+cuda::batch_detail::PagedRows KVCachePagedCuda::decode_layout(const cuda::batch_detail::Row* rows,
+                                                             bool recording) const {
+    impl_->ensure_ready();
+    if (recording) {
+        cudaStreamCaptureStatus status{};
+        check(cudaStreamIsCapturing(impl_->stream, &status), "query paged batch capture");
+        if (status != cudaStreamCaptureStatusActive || !impl_->sequences.empty() ||
+            impl_->free.size() != impl_->blocks.size())
+            throw std::logic_error("paged batch capture requires an empty pool");
+    } else {
+        impl_->require_eager();
+    }
+    if (!impl_->tables || impl_->dtype != DType::BF16)
+        throw std::logic_error("batched decode requires initialized BF16 page tables");
+    const auto plane = impl_->block * impl_->heads * impl_->dim;
+    return {static_cast<std::uint16_t*>(impl_->storage), plane, rows, impl_->tables->device,
+            2 * impl_->layers * plane, impl_->blocks.size(),
+            static_cast<int>(std::min(impl_->block, impl_->max_tokens))};
+}
+
+std::size_t KVCachePagedCuda::check_batch_row(SeqId id, Pos pos, Pos length,
                                               const Tensor& input, const Tensor* output) const {
     const auto& seq = impl_->sequence(id);
     if (pos < 0 || length <= 0 || static_cast<std::uint64_t>(pos) >= seq.capacity ||
@@ -435,14 +460,14 @@ std::size_t KVCachePagedCuda::check_graph_row(SeqId id, Pos pos, Pos length,
     }
     return ceil_blocks(written + static_cast<std::size_t>(length), impl_->block) - seq.blocks.size();
 }
-void KVCachePagedCuda::check_graph_budget(std::size_t pages) const { impl_->check_budget(pages); }
+void KVCachePagedCuda::check_batch_budget(std::size_t pages) const { impl_->check_budget(pages); }
 
-cuda::graph_detail::DecodeStep KVCachePagedCuda::stage_decode(SeqId id, Pos pos) {
+std::size_t KVCachePagedCuda::stage_table_row(SeqId id, Pos pos) {
     auto& seq = impl_->sequence(id);
     // The owner preflighted the entire batch; all row IDs are distinct.
     if (static_cast<std::size_t>(pos) % impl_->block == 0) impl_->acquire_page(seq);
     impl_->upload_row(seq, seq.blocks.size());
-    return {pos, seq.table_row * impl_->tables->stride};
+    return seq.table_row * impl_->tables->stride;
 }
 void KVCachePagedCuda::commit_decode(SeqId id, Pos pos) {
     auto& seq = impl_->sequence(id);
@@ -450,7 +475,9 @@ void KVCachePagedCuda::commit_decode(SeqId id, Pos pos) {
     std::ranges::fill(seq.written, end);
     if (end % impl_->block == 0) impl_->blocks[seq.blocks.back()].completed_layers = impl_->layers;
 }
-void KVCachePagedCuda::fail_replay() noexcept { impl_->failed = true; }
+void KVCachePagedCuda::fail_decode() noexcept { impl_->failed = true; }
+
+#ifdef LEAF_ENABLE_CUDA_GRAPH
 
 cuda::PagedKVView KVCachePagedCuda::record_decode_append(const cuda::graph_detail::DecodeRecording&,
         std::size_t layer, const cuda::graph_detail::DecodeStep* step, const Tensor& k, const Tensor& v) {

@@ -13,7 +13,7 @@ public:
     explicit QuantBlasContext(BlasContext&& context);
     [[nodiscard]] cudaStream_t stream() const noexcept { return blas_.stream(); }
     [[nodiscard]] int device() const noexcept { return blas_.device(); }
-    // The tied BF16 embedding projects the last hidden row to FP32 logits.
+    // The tied BF16 embedding projects one or more hidden rows to FP32 logits.
     void project_logits(const Tensor& input, const Tensor& table, Tensor& output) {
         matmul(blas_, input, table, output);
     }
@@ -21,6 +21,8 @@ public:
 private:
     BlasContext blas_;
     friend void matmul_w8(QuantBlasContext&, const Tensor&, const Tensor&, Tensor&, Tensor*);
+    friend void decode_w8(QuantBlasContext&, const Tensor&, const Tensor&, Tensor&);
+    friend void decode_w4(QuantBlasContext&, const Tensor&, const Tensor&, Tensor&);
     friend void matmul_w4(QuantBlasContext&, const Tensor&, const Tensor&, Tensor&, Tensor*);
 };
 
@@ -32,6 +34,14 @@ private:
 // context stream until completion. No per-call allocation or synchronization.
 void matmul_w8(QuantBlasContext& context, const Tensor& input, const Tensor& weight,
                Tensor& output, Tensor* scratch = nullptr);
+
+// Explicit W8 decode [2..8,K] x [N,K]^T. One pass over the codes per
+// batch, no expansion workspace. Same FP32 dequantization as single-row GEMV.
+void decode_w8(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output);
+
+// Direct K32 decode, even columns in low nibbles. Calibration belongs to
+// the model, not the individual matrix; the batch executor requires LS3.
+void decode_w4(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output);
 
 // Same logical shape, outputs and scratch contract. W4 v1 stores each row
 // as ceil(K/2) bytes (even column in the low nibble), K32 FP32 scales.

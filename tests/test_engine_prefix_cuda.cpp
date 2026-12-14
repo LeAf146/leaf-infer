@@ -90,9 +90,10 @@ void quantized_prefix(const Qwen3Config& config, const CudaQuantWeights& weights
     PrefixCacheOptions options{131, 125, "quantized-long", 1, 1, Mode::FlashPaged};
     const std::array<TokenId, 2> seed{9707, 13};
     const auto prompt = repeat(seed, 2016), expected = repeat(seed, 32);
-    for (const auto mode : {Mode::FlashPaged, Mode::FlashPagedGraph}) {
+    for (const auto mode : {Mode::FlashPaged, Mode::FlashPagedGraph, Mode::FlashPagedBatch, Mode::FlashPagedBatchGraph}) {
         options.execution = mode;
-        const bool graph = mode == Mode::FlashPagedGraph;
+        const bool batched = mode == Mode::FlashPagedBatch || mode == Mode::FlashPagedBatchGraph;
+        const bool graph = mode == Mode::FlashPagedGraph || mode == Mode::FlashPagedBatchGraph;
         if (weights.format() == CudaQuantWeights::Format::W4) {
             expect_error<std::invalid_argument>([&]{ CudaQwen3PrefixEngine bad(config, weights, tokenizer, options); },
                                                 "uncalibrated W4 accepted");
@@ -105,6 +106,10 @@ void quantized_prefix(const Qwen3Config& config, const CudaQuantWeights& weights
             continue;
         }
 #endif
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+        first_graph = nullptr;
+        graph_changed = false;
+#endif
         CudaQwen3PrefixEngine engine(config, weights, tokenizer, options, 0, 2, 256, true);
         for (const bool hot : {false, true}) {
 #if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
@@ -115,7 +120,17 @@ void quantized_prefix(const Qwen3Config& config, const CudaQuantWeights& weights
             require(engine.stats().requests == (hot ? 2U : 1U), "wrong initial page reservation");
             std::size_t polls = 0, done = 0;
             while (engine.has_online_requests()) {
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+                const auto prior = engine.stats();
+                const auto submitted = launches;
+#endif
                 const auto event = engine.poll();
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+                const auto current = engine.stats();
+                require(launches - submitted == (batched ? current.replay_batches - prior.replay_batches
+                                                        : current.replay_rows - prior.replay_rows),
+                        "online SDK launch count differs from replay accounting");
+#endif
                 require(event.batch_executed && ++polls <= 40, "stalled long Prefix queue");
                 for (auto id : event.completed) {
                     require(engine.take_result(id) == expected, "long Prefix greedy drift");
@@ -130,11 +145,22 @@ void quantized_prefix(const Qwen3Config& config, const CudaQuantWeights& weights
                     stats.eager_decode_rows == 62 - rows && stats.cached_blocks == 125 && stats.free_blocks == 6,
                     "mixed fallback, cached blocks or replay count changed");
 #if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
-            require(!graph_changed && launches == before + rows, "missing replay or changed graph handle");
+            require(launches == before + (batched ? stats.replay_batches : rows) &&
+                    (!graph_changed || (graph && batched)), "missing replay or unexpected graph handle");
 #endif
-            std::cout << (graph ? "graph" : "eager") << (hot ? " hot" : " cold") << " polls=" << polls
+            std::cout << (batched ? "batch-" : "") << (graph ? "graph" : "eager")
+                      << (hot ? " hot" : " cold") << " polls=" << polls
                       << " hits=" << stats.cache_hits << " prefill=" << stats.prefill_tokens
                       << " replay_rows=" << stats.replay_rows << " eager_decode=" << stats.eager_decode_rows << '\n';
+        }
+        if (batched) {
+            const Request pair[]{{7, prompt, 32}, {3, prompt, 32}};
+            require(engine.generate_batch(pair) == std::vector<std::vector<TokenId>>{expected, expected},
+                    "quantized finite Prefix drift");
+            const auto stats = engine.stats();
+            counters(stats, 2, 2, 4000, 32, 62, 2, 0);
+            require(stats.replay_rows == (graph ? 62U : 0U) && stats.replay_batches == (graph ? 31U : 0U),
+                    "quantized finite replay mismatch");
         }
         engine.clear_prefix_cache();
         require(engine.stats().free_blocks == 131 && !engine.stats().cached_blocks, "long Prefix page leak");
@@ -449,6 +475,65 @@ int main(int argc,char** argv){
             const auto stats = paged.stats();
             require(stats.replay_batches==0 && stats.replay_rows==0 && stats.eager_decode_rows==4 &&
                     stats.reused_tokens==32, "paged eager marked as replay");
+        }
+        for (auto mode : {PrefixExecution::FlashPagedBatch, PrefixExecution::FlashPagedBatchGraph}) {
+            PrefixCacheOptions options{6, 2, "paged-batch", 1, 1, mode};
+            const bool replay = mode == PrefixExecution::FlashPagedBatchGraph;
+#ifndef LEAF_ENABLE_CUDA_GRAPH
+            if (replay) {
+                expect_error<std::invalid_argument>([&]{CudaQwen3PrefixEngine bad(config,weights.weights(),tokenizer,options);},
+                                                    "disabled build accepted paged batch graphs");
+                continue;
+            }
+#endif
+            CudaQwen3PrefixEngine engine(config, weights.weights(), tokenizer, options, 0, 2, 64, true);
+            const Request pair[]{{73, prompt33, 5}, {19, prompt33, 5}};
+            const std::vector<std::vector<TokenId>> expected{baseline33, baseline33};
+            for (bool hot : {false, true}) {
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+                const auto before = launches;
+#endif
+                require(engine.generate_batch(pair) == expected, "batched Prefix continuation changed");
+                const auto stats = engine.stats();
+                const auto replayed = replay ? (hot ? 8U : 7U) : 0U;
+                require(!stats.failed && stats.cache_hits == (hot ? 2U : 0U) &&
+                        stats.prefill_tokens == (hot ? 2U : 66U) && stats.eager_decode_rows == 8 - replayed &&
+                        stats.replay_rows == replayed && stats.replay_batches == (replay ? 4U : 0U) &&
+                        stats.cached_blocks == 2 && stats.free_blocks == 4, "batched Prefix accounting mismatch");
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+                require(launches - before == stats.replay_batches, "finite Prefix graph launch count");
+#endif
+            }
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+            const auto online_before = launches;
+#endif
+            engine.submit_request(pair[1]);
+            engine.submit_request(pair[0]);
+            require(engine.poll().completed.empty() && engine.poll().completed.empty(), "early batched completion");
+            engine.cancel_request(73);
+            engine.submit_request({73, prompt33, 5});
+            std::vector<SeqId> done;
+            for (int steps = 0; engine.has_online_requests(); ++steps) {
+                const auto event = engine.poll();
+                require(steps < 8 && event.batch_executed, "batched Prefix queue stalled");
+                for (auto id : event.completed) {
+                    require(engine.take_result(id) == baseline33, "cancel/reuse changed continuation");
+                    done.push_back(id);
+                }
+            }
+            require(done == std::vector<SeqId>{19, 73}, "batched Prefix completion order");
+            const auto online_stats = engine.stats();
+            require(online_stats.requests == 3 && online_stats.cache_hits == 3 && online_stats.decode_tokens == 9 &&
+                    online_stats.replay_rows == (replay ? 8U : 0U) && online_stats.replay_batches == (replay ? 5U : 0U) &&
+                    online_stats.eager_decode_rows == (replay ? 1U : 9U), "online Prefix graph accounting");
+#if defined(LEAF_TEST_PREFIX_FAILURE) && defined(LEAF_ENABLE_CUDA_GRAPH)
+            require(launches - online_before == online_stats.replay_batches, "online Prefix graph launch count");
+#endif
+            engine.clear_prefix_cache();
+            require(engine.stats().free_blocks == 6 && !engine.stats().cached_blocks,
+                    "queued Prefix request leaked a private tail");
+            std::cout << "BF16 paged batch " << (replay ? "graph" : "eager")
+                      << ": cold, hot, online cancel and ID reuse passed\n";
         }
         std::cout<<"Explicit Prefix Engine CUDA tests passed\n";
     }catch(const std::exception& error){std::cerr<<"Prefix Engine CUDA test failed: "<<error.what()<<'\n';return 1;}

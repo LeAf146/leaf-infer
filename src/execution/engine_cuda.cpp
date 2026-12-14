@@ -588,25 +588,96 @@ template class CudaQwen3QuantEngineT<CudaWeightMode::W4>;
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 struct CudaQwen3DynamicGraphEngine::Impl : OnlineRunner {
     using Graph = CudaQwen3GraphExecutor;
+    // Only partition scheduler-owned rows: sequence IDs are unique, and I/O
+    // has already been validated and bound to disjoint engine-owned buffers.
+    struct Group {
+        static constexpr std::size_t limit = cuda::batch_detail::max_rows;
+        Batch batch;
+        std::array<Tensor, limit> inputs{}, outputs{};
+        Group() {
+            batch.seq_ids.reserve(limit);
+            batch.token_positions.reserve(limit);
+            batch.scheduled_len.reserve(limit);
+            batch.is_prefill.reserve(limit);
+            batch.sample_logits.reserve(limit);
+        }
+        void clear() {
+            batch.seq_ids.clear();
+            batch.token_positions.clear();
+            batch.scheduled_len.clear();
+            batch.is_prefill.clear();
+            batch.sample_logits.clear();
+        }
+        void add(const Batch& source, std::size_t i, const Tensor& input, const Tensor& output) {
+            const auto j = batch.seq_ids.size();
+            inputs[j] = input;
+            outputs[j] = output;
+            batch.seq_ids.push_back(source.seq_ids[i]);
+            batch.token_positions.push_back(source.token_positions[i]);
+            batch.scheduled_len.push_back(source.scheduled_len[i]);
+            batch.is_prefill.push_back(source.is_prefill[i]);
+            batch.sample_logits.push_back(source.sample_logits[i]);
+        }
+        Graph::Path submit(Graph& executor) {
+            const auto n = batch.seq_ids.size();
+            return executor.forward_batch(batch, {inputs.data(), n}, {outputs.data(), n});
+        }
+    };
+    struct MixedPlan {
+        Group prefill, decode;
+        bool prepare(const Batch& batch, std::span<const Tensor> ids, std::span<Tensor> logits) {
+            if (ids.size() < 3 || ids.size() > Group::limit) return false;
+            const auto count = static_cast<std::size_t>(std::ranges::count(batch.is_prefill, 0));
+            if (count < 2 || count == ids.size()) return false;
+            prefill.clear();
+            decode.clear();
+            for (std::size_t i = 0; i < ids.size(); ++i)
+                (batch.is_prefill[i] ? prefill : decode).add(batch, i, ids[i], logits[i]);
+            return true;
+        }
+    };
     Graph graph;
     DynamicGraphStats last;
+    std::unique_ptr<MixedPlan> mixed;
+    static Graph::PositionMode mode(const DynamicGraphOptions& options) {
+        if (options.group_mixed_decode && !options.batch_decode)
+            throw std::invalid_argument("mixed grouping requires batched decode graphs");
+        return options.batch_decode ? Graph::PositionMode::Batched : Graph::PositionMode::Dynamic;
+    }
 
     Impl(const Qwen3Config& c, const DeviceModelWeights& w, DynamicGraphOptions options, int ordinal)
         : OnlineRunner(c, w, ordinal, options.max_active_sequences, options.max_batch_tokens,
                        options.chunked_prefill, options.max_queued_requests),
           graph(c, w, stream, max_active_sequences, Qwen3Config::context_limit, {},
-                CudaAttentionMode::FlashFast, Graph::PositionMode::Dynamic) {
+                CudaAttentionMode::FlashFast, mode(options)),
+          mixed(options.group_mixed_decode ? std::make_unique<MixedPlan>() : nullptr) {
         allocate_io();
         last.buckets = graph.graph_count();
     }
     Impl(const Qwen3Config& c, const CudaQuantWeights& w, DynamicGraphOptions options)
         : OnlineRunner(c, w.weights(), w.device(), options.max_active_sequences, options.max_batch_tokens,
                        options.chunked_prefill, options.max_queued_requests),
-          graph(c, w, stream, max_active_sequences, Qwen3Config::context_limit) {
+          graph(c, w, stream, max_active_sequences, Qwen3Config::context_limit, mode(options)),
+          mixed(options.group_mixed_decode ? std::make_unique<MixedPlan>() : nullptr) {
         allocate_io();
         last.buckets = graph.graph_count();
     }
     void forward(const Batch& batch, std::span<const Tensor> ids, std::span<Tensor> logits, DynamicGraphStats& counts) {
+        if (mixed && mixed->prepare(batch, ids, logits)) {
+            // Both groups write the original logit rows. Sample once in the
+            // scheduler's order after both submissions; never rerun the batch.
+            (void)mixed->prefill.submit(graph);
+            const auto rows = mixed->decode.batch.seq_ids.size();
+            if (mixed->decode.submit(graph) == Graph::Path::Replay) {
+                ++counts.replay_batches;
+                counts.replay_rows += rows;
+                ++counts.mixed_replay_batches;
+                counts.mixed_replay_rows += rows;
+            } else {
+                counts.eager_decode_rows += rows;
+            }
+            return;
+        }
         if (graph.forward_batch(batch, ids, logits) == Graph::Path::Replay) {
             ++counts.replay_batches;
             counts.replay_rows += ids.size();

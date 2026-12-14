@@ -1,8 +1,10 @@
 #pragma once
 
+#include "decode_batch_cuda.h"
 #include "kv_cache_group_cuda.h"
 
 namespace leaf {
+namespace cuda::batch_detail { class DenseAccess; }
 #ifdef LEAF_ENABLE_CUDA_GRAPH
 namespace cuda::graph_detail { class DecodeRecording; }
 #endif
@@ -26,6 +28,8 @@ public:
     // Borrow this Group's direct-prefix provider; no storage is allocated.
     // Consumers follow the same single-owner, same-stream eager contract.
     [[nodiscard]] const cuda::ContiguousKVProvider* device_prefix() override;
+    // Read-only validation before submitting a multi-sequence decode batch.
+    void check_decode_row(SeqId id, Pos position, const Tensor& input, const Tensor& output) const;
 #ifdef LEAF_ENABLE_CUDA_GRAPH
     // Replay bypasses append(). Validate all layer cursors before launch and
     // account for exactly one submitted write only after a successful launch.
@@ -51,6 +55,17 @@ public:
     [[nodiscard]] DType dtype() const noexcept override;
 
 private:
+    // Only the executor can obtain the writable layout, after the whole
+    // batch has been checked. No host cursor is advanced by planning.
+    friend class cuda::batch_detail::DenseAccess;
+#ifdef LEAF_ENABLE_CUDA_GRAPH
+    friend class CudaQwen3GraphExecutor;
+#endif
+    [[nodiscard]] std::size_t check_batch_row(SeqId id, Pos position, Pos length,
+                                              const Tensor& input, const Tensor* output) const;
+    [[nodiscard]] cuda::batch_detail::DenseKV decode_layout(const cuda::batch_detail::Row* rows) const;
+    [[nodiscard]] std::size_t slot_offset(SeqId id) const;
+    void commit_rows(std::span<const SeqId> ids, std::span<const Pos> positions);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

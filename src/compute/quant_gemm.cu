@@ -49,6 +49,17 @@ __device__ __forceinline__ int nibble(unsigned bits) {
     return static_cast<int>((bits & 15U) ^ 8U) - 8;
 }
 
+template<bool W4>
+__device__ __forceinline__ int4 load_codes(const std::int8_t* w, int col) {
+    if constexpr (W4) {
+        const auto bits = *reinterpret_cast<const std::uint16_t*>(w + col / 2);
+        return make_int4(nibble(bits), nibble(bits >> 4), nibble(bits >> 8), nibble(bits >> 12));
+    } else {
+        const auto bytes = *reinterpret_cast<const char4*>(w + col);
+        return make_int4(bytes.x, bytes.y, bytes.z, bytes.w);
+    }
+}
+
 // A warp processes 128 columns per iteration. W8 shares one scale across
 // the warp; W4 uses four scales, each shared by eight adjacent lanes.
 template<class Out, bool Packed, bool W4>
@@ -66,14 +77,7 @@ __global__ void gemv(const BF* x, const std::int8_t* codes, const float* scales,
         }
         const float scale = scales[row * groups + col / (W4 ? 32 : 128)];
         if constexpr (Packed) {
-            int4 q;
-            if constexpr (W4) {
-                const auto bits = *reinterpret_cast<const std::uint16_t*>(w + col / 2);
-                q = make_int4(nibble(bits), nibble(bits >> 4), nibble(bits >> 8), nibble(bits >> 12));
-            } else {
-                const auto bytes = *reinterpret_cast<const char4*>(w + col);
-                q = make_int4(bytes.x, bytes.y, bytes.z, bytes.w);
-            }
+            const auto q = load_codes<W4>(w, col);
             const uint2 a = *reinterpret_cast<const uint2*>(x + col);
             acc += __uint_as_float(a.x << 16) * (scale * q.x);
             acc += __uint_as_float(a.x & 0xffff0000U) * (scale * q.y);
@@ -92,6 +96,86 @@ __global__ void gemv(const BF* x, const std::int8_t* codes, const float* scales,
     #pragma unroll
     for (int d = 16; d; d /= 2) acc += __shfl_down_sync(0xffffffffU, acc, d);
     if (!lane) y[row] = static_cast<Out>(acc);
+}
+
+// One warp owns an output column for all Rows. Load and dequantize each
+// four-code vector once, then reuse it without changing GEMV's K order.
+template<int Rows, class Out, bool Packed, bool W4>
+__global__ void decode_rows(const BF* x, const std::int8_t* codes, const float* scales,
+                            Out* y, int n, int k, int groups) {
+    const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (row >= static_cast<std::size_t>(n)) return;
+    const auto* w = codes + row * (W4 ? 1 + (k - 1) / 2 : k);
+    const int lane = threadIdx.x;
+    float acc[Rows]{};
+    // Each tile spans four K32 groups for W4, one K128 group for W8.
+    for (int t = 0; t <= (k - 1) / tile; ++t) {
+        const int col = t * tile + lane * 4;
+        if constexpr (!Packed) {
+            if (col >= k) continue;
+        }
+        const float scale = scales[row * groups + col / (W4 ? 32 : 128)];
+        if constexpr (Packed) {
+            const auto q = load_codes<W4>(w, col);
+            const float4 d = make_float4(scale * q.x, scale * q.y, scale * q.z, scale * q.w);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const auto a = *reinterpret_cast<const uint2*>(x + static_cast<std::size_t>(r) * k + col);
+                acc[r] += __uint_as_float(a.x << 16) * d.x;
+                acc[r] += __uint_as_float(a.x & 0xffff0000U) * d.y;
+                acc[r] += __uint_as_float(a.y << 16) * d.z;
+                acc[r] += __uint_as_float(a.y & 0xffff0000U) * d.w;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (col + i >= k) break;
+                const int j = col + i;
+                const int code = W4 ? nibble(static_cast<unsigned char>(w[j / 2]) >> (4 * (j % 2))) : w[j];
+                const float d = scale * code;
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r)
+                    acc[r] += static_cast<float>(x[static_cast<std::size_t>(r) * k + col + i]) * d;
+            }
+        }
+    }
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) acc[r] += __shfl_down_sync(0xffffffffU, acc[r], delta);
+    }
+    if (!lane) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) y[static_cast<std::size_t>(r) * n + row] = static_cast<Out>(acc[r]);
+    }
+}
+
+template<class Out, bool W4>
+void launch_decode(const Tensor& x, const Tensor& w, Tensor& y, int n, int k, int groups, cudaStream_t stream) {
+    const auto* in = static_cast<const BF*>(x.data);
+    const auto* codes = static_cast<const std::int8_t*>(w.data);
+    const auto* scales = static_cast<const float*>(w.quant->scales->data);
+    const auto blocks = 1 + (n - 1) / warps;
+    auto* out = static_cast<Out*>(y.data);
+    constexpr auto alignment = W4 ? alignof(std::uint16_t) : alignof(char4);
+    const bool packed = k % tile == 0 && reinterpret_cast<std::uintptr_t>(in) % alignof(uint2) == 0 &&
+                        reinterpret_cast<std::uintptr_t>(codes) % alignment == 0;
+    const auto launch = [&]<int Rows>() {
+        const dim3 block(32, warps);
+        if (packed) decode_rows<Rows, Out, true, W4><<<blocks, block, 0, stream>>>(in, codes, scales, out, n, k, groups);
+        else decode_rows<Rows, Out, false, W4><<<blocks, block, 0, stream>>>(in, codes, scales, out, n, k, groups);
+    };
+    switch (x.shape[0]) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        default: throw std::invalid_argument("quantized decode requires 2..8 rows");
+    }
+    check(cudaGetLastError(), "quantized batch projection launch");
 }
 
 template<bool W4>
@@ -141,7 +225,7 @@ QuantBlasContext::QuantBlasContext(BlasContext&& context) : blas_(std::move(cont
         throw std::runtime_error("cannot configure full-precision cuBLAS reduction for quantized weights");
 }
 
-template<bool W4>
+template<bool W4, bool Decode = false>
 static void project(BlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output, Tensor* scratch) {
     constexpr int group = W4 ? 32 : 128;
     constexpr auto storage = W4 ? DType::U8 : DType::I8;
@@ -164,6 +248,11 @@ static void project(BlasContext& context, const Tensor& input, const Tensor& wei
     int current = -1;
     check(cudaGetDevice(&current), "query quantized projection device");
     if (current != device.index) throw std::invalid_argument("quantized projection device is not current");
+    if constexpr (Decode) {
+        if (output.dtype == DType::F32) launch_decode<float, W4>(input, weight, output, n, k, groups, context.stream());
+        else launch_decode<BF, W4>(input, weight, output, n, k, groups, context.stream());
+        return;
+    }
     if (input.shape[0] == 1) {
         if (output.dtype == DType::F32) launch_row<float, W4>(input, weight, output, n, k, groups, context.stream());
         else launch_row<BF, W4>(input, weight, output, n, k, groups, context.stream());
@@ -184,6 +273,14 @@ static void project(BlasContext& context, const Tensor& input, const Tensor& wei
 
 void matmul_w8(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output, Tensor* scratch) {
     project<false>(context.blas_, input, weight, output, scratch);
+}
+
+void decode_w8(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output) {
+    project<false, true>(context.blas_, input, weight, output, nullptr);
+}
+
+void decode_w4(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output) {
+    project<true, true>(context.blas_, input, weight, output, nullptr);
 }
 
 void matmul_w4(QuantBlasContext& context, const Tensor& input, const Tensor& weight, Tensor& output, Tensor* scratch) {

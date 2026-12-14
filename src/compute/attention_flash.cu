@@ -12,12 +12,10 @@ struct ContiguousKV {
     const T* k;
     const T* v;
 
-#ifdef LEAF_ENABLE_CUDA_GRAPH
     __device__ void select_slot(std::size_t offset) {
         k += offset;
         v += offset;
     }
-#endif
 
     __device__ void stage(int token, int head, int heads, int dim, int lane, float* keys, float* values) const {
         const auto base = (static_cast<std::size_t>(token) * heads + head) * dim;
@@ -28,6 +26,26 @@ struct ContiguousKV {
     }
 };
 } // namespace
+
+void batch_detail::attention(const DenseKV& kv, std::size_t layer, const Tensor& q, float scale,
+                             Tensor& output, cudaStream_t stream) {
+    using BF = __nv_bfloat16;
+    const dim3 grid(16, 1, static_cast<unsigned>(q.shape[0]));
+    const auto* keys = reinterpret_cast<const BF*>(kv.pool + layer * 2 * kv.plane);
+    const auto* values = keys + kv.plane;
+    const auto* query = static_cast<const BF*>(q.data);
+    auto* out = static_cast<BF*>(output.data);
+    if (kv.scalar) {
+        const ContiguousKV<BF> layout{keys, values};
+        flash_detail::flash_kernel<0, 1, true><<<grid, flash_detail::query_tile * 32, 0, stream>>>(
+            query, layout, out, 1, kv.rows, 16, 8, 128, scale, true);
+        flash_detail::check(cudaGetLastError(), "batch scalar FLASH decode");
+    }
+    if (kv.split) {
+        flash_decode::decode<<<grid, 1024, 0, stream>>>(query, keys, values, out, kv.rows, 8, scale);
+        flash_detail::check(cudaGetLastError(), "batch split FLASH decode");
+    }
+}
 
 void attention_flash(const Tensor& q, const Tensor& k, const Tensor& v, float scale,
                      bool causal, Tensor& output, cudaStream_t stream) {

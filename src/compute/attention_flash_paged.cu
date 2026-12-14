@@ -11,9 +11,7 @@ struct PagedKV {
     std::size_t stride;
     std::size_t pool_blocks;
     int page;
-#ifdef LEAF_ENABLE_CUDA_GRAPH
     __device__ void select_slot(std::size_t row_offset) { ids += row_offset; }
-#endif
 
     __device__ void stage(int token, int head, int heads, int dim, int lane, float* keys, float* values) const {
         const int logical = token / page;
@@ -88,6 +86,18 @@ void dispatch(const Tensor& q, const PagedKVView& kv, float scale, bool causal, 
                             scale, causal, output, kv.stream);
 }
 } // namespace
+
+void batch_detail::attention(const PagedRows& kv, std::size_t layer, const Tensor& q, float scale,
+                             Tensor& output, cudaStream_t stream) {
+    using T = __nv_bfloat16;
+    const auto* keys = reinterpret_cast<const T*>(kv.pool + layer * 2 * kv.plane);
+    const PagedKV<T> layout{keys, keys + kv.plane, kv.table, kv.stride, kv.pool_blocks, kv.page};
+    const dim3 grid(16, 1, static_cast<unsigned>(q.shape[0]));
+    // Match direct paged eager even for histories beyond the dense split threshold.
+    flash_detail::flash_kernel<0, 1><<<grid, flash_detail::query_tile * 32, 0, stream>>>(
+        static_cast<const T*>(q.data), layout, static_cast<T*>(output.data), 1, kv.rows, 16, 8, 128, scale, true);
+    flash_detail::check(cudaGetLastError(), "batch paged FLASH decode");
+}
 
 void attention_flash_paged(const Tensor& q, const PagedKVView& kv, float scale, bool causal, Tensor& output) {
     const auto bytes = flash_detail::validate_query(q, output, scale);
